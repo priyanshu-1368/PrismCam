@@ -19,7 +19,6 @@ public:
     explicit PrismCamOutputPin(PrismCamFilter* pFilter);
     ~PrismCamOutputPin();
 
-    // Lifetime delegated to owning filter (standard DirectShow aggregate pattern)
     STDMETHODIMP QueryInterface(REFIID riid, void** ppv) override;
     STDMETHODIMP_(ULONG) AddRef() override;
     STDMETHODIMP_(ULONG) Release() override;
@@ -47,7 +46,7 @@ public:
     STDMETHODIMP GetNumberOfCapabilities(int* piCount, int* piSize) override;
     STDMETHODIMP GetStreamCaps(int iIndex, AM_MEDIA_TYPE** ppmt, BYTE* pSCC) override;
 
-    // IKsPropertySet (returns PIN_CATEGORY_CAPTURE for OBS / Chromium / Zoom compatibility)
+    // IKsPropertySet
     STDMETHODIMP Set(
         REFGUID guidPropSet,
         DWORD dwPropID,
@@ -76,6 +75,7 @@ public:
     STDMETHODIMP SetSink(IQualityControl* piqc) override;
 
     // Filter state notifications
+    void CommitAllocator();
     void StartStreaming();
     void StopStreaming();
     bool IsConnected() const;
@@ -94,10 +94,11 @@ private:
     AM_MEDIA_TYPE m_mediaType{};
     bool m_hasMediaType = false;
 
-    // Current preferred / negotiated stream format
+    // Default negotiated format: 1280x720 @ 30 FPS RGB32 (BGRA)
     int m_width = 1280;
     int m_height = 720;
     int m_fps = 30;
+    int m_bitCount = 32;
     bool m_topDown = false;
 
     std::atomic<bool> m_streaming{false};

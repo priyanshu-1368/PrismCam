@@ -1,7 +1,10 @@
 """
-PrismCam PC Studio MainWindow (OBS / DroidCam-style PySide6 UI).
-Manages multi-device sources, single-worker MJPEG streaming, strict true-connection
-watchdog, shared memory output to "PrismCam Video", audio mixer, tray, hotkeys, and themes.
+PrismCam Studio MainWindow matching the DroidCam / OBS "Rachni" layout.
+Integrates:
+  - Native Python MJPEG reader (stream_worker.py) with strict 2.5s watchdog
+  - Shared Memory v2 writer (Local\\PrismCamVideoBuffer_v2, bottom-up BGRA32)
+  - 1-click Test Pattern generator for instant OBS verification
+  - Exact Rachni menu bar, toolbar, Sources dock, Audio Mixer dock, 5-tab Settings, Tray & Hotkeys
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from PySide6.QtWidgets import (
     QApplication,
     QFrame,
     QHBoxLayout,
+    QInputDialog,
     QLabel,
     QMainWindow,
     QMenu,
@@ -39,7 +43,7 @@ from settings_dialog import (
     SettingsDialog,
     SourcePropertiesDialog,
 )
-from shm_writer import SharedMemoryWriter
+from shm_writer import SharedMemoryWriter, generate_test_pattern_bgr
 from stream_worker import MjpegStreamWorker
 from system_utils import (
     apply_process_priority,
@@ -53,7 +57,6 @@ from widgets import (
     PreviewCanvas,
     SourcesPanel,
     build_stylesheet,
-    get_theme_palette,
 )
 
 try:
@@ -79,9 +82,9 @@ class PrismCamMainWindow(QMainWindow):
         super().__init__()
         self.cfg: dict[str, Any] = load_config()
         self.app_icon = load_prismcam_icon()
-        self.setWindowTitle("PrismCam Studio — Virtual Webcam Client")
+        self.setWindowTitle("PrismCam Client")
         self.setWindowIcon(self.app_icon)
-        self.resize(1120, 760)
+        self.resize(1060, 740)
         self.setMinimumSize(820, 560)
 
         self.shm_writer = SharedMemoryWriter()
@@ -91,10 +94,16 @@ class PrismCamMainWindow(QMainWindow):
         self._last_frame_bgr: Optional[np.ndarray] = None
         self._last_resolution: str = "--"
         self._rendered_fps: float = 0.0
+        self._phone_frames_decoded: int = 0
         self._diag_logs: list[str] = []
         self._shortcuts: list[QShortcut] = []
-        self._driver_ok: bool = False
         self._quitting: bool = False
+
+        # 1-click Test Pattern timer (pushes color bars into Shared Memory v2)
+        self._test_pattern_tick: int = 0
+        self._test_pattern_timer = QTimer(self)
+        self._test_pattern_timer.timeout.connect(self._tick_test_pattern)
+
         self._process = psutil.Process(os.getpid()) if psutil is not None else None
         if self._process is not None:
             try:
@@ -112,7 +121,6 @@ class PrismCamMainWindow(QMainWindow):
         self._rebuild_hotkeys()
         self._update_toolbar_state()
 
-        # Timers: UI watchdog + meter decay + status bar telemetry
         self._watchdog_timer = QTimer(self)
         self._watchdog_timer.timeout.connect(self._tick_watchdog_and_meters)
         self._watchdog_timer.start(80)
@@ -120,25 +128,28 @@ class PrismCamMainWindow(QMainWindow):
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.timeout.connect(self._tick_telemetry)
         self._telemetry_timer.start(1000)
-
         self._tick_telemetry()
 
         if self.cfg["general"].get("minimize_to_tray_on_start", False) and self._tray is not None:
             QTimer.singleShot(0, self.hide)
 
     # ------------------------------------------------------------------
-    # Menu Bar
+    # Exact Rachni Menu Bar: File | View | Help
     # ------------------------------------------------------------------
     def _build_menu_bar(self) -> None:
         mb = self.menuBar()
 
         # File
-        file_menu = mb.addMenu("&File")
-        act_add = QAction("Add Source (Wi-Fi / USB Phone)...", self)
-        act_add.triggered.connect(self._add_source)
-        file_menu.addAction(act_add)
+        file_menu = mb.addMenu("File")
+        add_menu = file_menu.addMenu("Add")
+        act_add_wifi = QAction("Add Wi-Fi Phone", self)
+        act_add_wifi.triggered.connect(lambda: self._add_source("wifi"))
+        act_add_usb = QAction("Add USB (ADB) Phone", self)
+        act_add_usb.triggered.connect(lambda: self._add_source("usb"))
+        add_menu.addAction(act_add_wifi)
+        add_menu.addAction(act_add_usb)
 
-        act_settings = QAction("Settings...", self)
+        act_settings = QAction("Settings", self)
         act_settings.setShortcut("Ctrl+,")
         act_settings.triggered.connect(lambda: self._open_settings(0))
         file_menu.addAction(act_settings)
@@ -149,22 +160,19 @@ class PrismCamMainWindow(QMainWindow):
         self.act_always_on_top.toggled.connect(self._toggle_always_on_top)
         file_menu.addAction(self.act_always_on_top)
 
-        act_installer = QAction("Open Driver Installer", self)
-        act_installer.triggered.connect(self._open_driver_installer)
-        file_menu.addAction(act_installer)
-
-        file_menu.addSeparator()
         act_exit = QAction("Exit", self)
         act_exit.triggered.connect(self._quit_app)
         file_menu.addAction(act_exit)
 
         # View
-        view_menu = mb.addMenu("&View")
+        view_menu = mb.addMenu("View")
         self.act_fullscreen = QAction("Fullscreen Interface", self)
         self.act_fullscreen.setShortcut("F11")
         self.act_fullscreen.setCheckable(True)
         self.act_fullscreen.toggled.connect(self._toggle_fullscreen)
         view_menu.addAction(self.act_fullscreen)
+
+        view_menu.addSeparator()
 
         self.act_show_controls = QAction("PrismCam Controls", self)
         self.act_show_controls.setCheckable(True)
@@ -185,85 +193,110 @@ class PrismCamMainWindow(QMainWindow):
         view_menu.addAction(self.act_show_status)
 
         view_menu.addSeparator()
+
         act_reset_ui = QAction("Reset UI", self)
         act_reset_ui.triggered.connect(self._reset_ui)
         view_menu.addAction(act_reset_ui)
 
         # Help
-        help_menu = mb.addMenu("&Help")
-        act_diag = QAction("Driver Status && Diagnostics...", self)
+        help_menu = mb.addMenu("Help")
+        act_diag = QAction("Driver Status && Diagnostics", self)
         act_diag.triggered.connect(self._open_diagnostics)
         help_menu.addAction(act_diag)
+
+        act_installer = QAction("Open Driver Installer", self)
+        act_installer.triggered.connect(self._open_driver_installer)
+        help_menu.addAction(act_installer)
 
         act_about = QAction("About PrismCam", self)
         act_about.triggered.connect(self._show_about)
         help_menu.addAction(act_about)
 
     # ------------------------------------------------------------------
-    # Central Layout (Preview + Source Action Toolbar + Bottom Splitter)
+    # Central UI: Black Canvas + Action Bar + Split Sources / Audio Mixer
     # ------------------------------------------------------------------
     def _build_central_ui(self) -> None:
         central = QWidget()
         root = QVBoxLayout(central)
-        root.setContentsMargins(8, 8, 8, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(0, 0, 0, 0)
+        root.setSpacing(0)
 
         self.main_splitter = QSplitter(Qt.Vertical)
 
-        # Top container: Preview + Action Toolbar
         top_widget = QWidget()
         top_layout = QVBoxLayout(top_widget)
         top_layout.setContentsMargins(0, 0, 0, 0)
-        top_layout.setSpacing(6)
+        top_layout.setSpacing(0)
 
         self.preview_canvas = PreviewCanvas()
         self.preview_canvas.set_preview_enabled(bool(self.cfg["general"].get("preview_enabled", True)))
         top_layout.addWidget(self.preview_canvas, 1)
 
-        # Source Action Toolbar
+        # Source Action Bar matching Rachni screenshot
         self.toolbar_frame = QFrame()
         self.toolbar_frame.setObjectName("ToolbarFrame")
+        self.toolbar_frame.setFixedHeight(36)
         tb = QHBoxLayout(self.toolbar_frame)
-        tb.setContentsMargins(10, 6, 10, 6)
-        tb.setSpacing(8)
+        tb.setContentsMargins(10, 2, 10, 2)
+        tb.setSpacing(6)
 
-        self.tb_source_label = QLabel("No Source Selected")
-        self.tb_source_label.setStyleSheet("font-weight: 700; font-size: 13px;")
-        self.tb_status_badge = QLabel("● Disconnected")
-        self.tb_status_badge.setStyleSheet("color: #EF4444; font-weight: 600; font-size: 12px;")
+        self.tb_source_label = QLabel("No source selected")
+        self.tb_source_label.setMinimumWidth(140)
+        self.tb_status_label = QLabel("● Disconnected")
+        self.tb_status_label.setStyleSheet("color: #EF4444; font-size: 11px; font-weight: 600;")
+
+        div1 = QFrame()
+        div1.setFrameShape(QFrame.VLine)
+        div1.setStyleSheet("color: #3A3E43;")
+
+        self.props_btn = QPushButton("⚙ Properties")
+        self.props_btn.setObjectName("FlatToolbarBtn")
+        self.props_btn.clicked.connect(lambda: self._open_source_properties(self._selected_source_id()))
+
+        self.filters_btn = QPushButton("◈ Filters")
+        self.filters_btn.setObjectName("FlatToolbarBtn")
+        self.filters_btn.clicked.connect(self._open_filters)
+
+        div2 = QFrame()
+        div2.setFrameShape(QFrame.VLine)
+        div2.setStyleSheet("color: #3A3E43;")
 
         self.start_stop_btn = QPushButton("Start")
         self.start_stop_btn.setObjectName("AccentButton")
-        self.start_stop_btn.setFixedWidth(96)
+        self.start_stop_btn.setFixedWidth(74)
         self.start_stop_btn.clicked.connect(self._toggle_selected_stream)
 
-        self.props_btn = QPushButton("Properties")
-        self.props_btn.clicked.connect(lambda: self._open_source_properties(self._selected_source_id()))
-
-        self.filters_btn = QPushButton("Filters")
-        self.filters_btn.clicked.connect(self._open_filters)
-
         self.screenshot_btn = QPushButton("Screenshot")
+        self.screenshot_btn.setObjectName("FlatToolbarBtn")
         self.screenshot_btn.clicked.connect(self._take_screenshot)
 
         tb.addWidget(self.tb_source_label)
-        tb.addWidget(self.tb_status_badge)
-        tb.addStretch()
-        tb.addWidget(self.start_stop_btn)
+        tb.addWidget(self.tb_status_label)
+        tb.addWidget(div1)
         tb.addWidget(self.props_btn)
         tb.addWidget(self.filters_btn)
+        tb.addWidget(div2)
+        tb.addStretch()
+        tb.addWidget(self.start_stop_btn)
         tb.addWidget(self.screenshot_btn)
 
         top_layout.addWidget(self.toolbar_frame)
         self.main_splitter.addWidget(top_widget)
 
-        # Bottom Split Panels: Sources (left) | Audio Mixer (right)
+        # Bottom Split Docks: Sources | Audio Mixer
+        bottom_wrap = QWidget()
+        bw_layout = QVBoxLayout(bottom_wrap)
+        bw_layout.setContentsMargins(4, 4, 4, 4)
+        bw_layout.setSpacing(0)
+
         self.bottom_splitter = QSplitter(Qt.Horizontal)
         self.sources_panel = SourcesPanel()
         self.sources_panel.selection_changed.connect(self._on_source_selected)
-        self.sources_panel.add_clicked.connect(self._add_source)
-        self.sources_panel.remove_clicked.connect(self._remove_source)
+        self.sources_panel.add_wifi_clicked.connect(lambda: self._add_source("wifi"))
+        self.sources_panel.add_usb_clicked.connect(lambda: self._add_source("usb"))
         self.sources_panel.properties_clicked.connect(self._open_source_properties)
+        self.sources_panel.rename_clicked.connect(self._rename_source)
+        self.sources_panel.remove_clicked.connect(self._remove_source)
         self.sources_panel.visibility_toggled.connect(self._on_source_visibility_toggled)
         self.sources_panel.lock_toggled.connect(self._on_source_lock_toggled)
 
@@ -276,12 +309,13 @@ class PrismCamMainWindow(QMainWindow):
         self.bottom_splitter.addWidget(self.audio_mixer)
         self.bottom_splitter.setStretchFactor(0, 1)
         self.bottom_splitter.setStretchFactor(1, 2)
-        self.bottom_splitter.setSizes([380, 720])
+        self.bottom_splitter.setSizes([300, 740])
 
-        self.main_splitter.addWidget(self.bottom_splitter)
-        self.main_splitter.setStretchFactor(0, 3)
+        bw_layout.addWidget(self.bottom_splitter)
+        self.main_splitter.addWidget(bottom_wrap)
+        self.main_splitter.setStretchFactor(0, 4)
         self.main_splitter.setStretchFactor(1, 1)
-        self.main_splitter.setSizes([490, 200])
+        self.main_splitter.setSizes([520, 170])
 
         root.addWidget(self.main_splitter, 1)
         self.setCentralWidget(central)
@@ -293,11 +327,14 @@ class PrismCamMainWindow(QMainWindow):
         sb = QStatusBar()
         self.setStatusBar(sb)
 
-        self.sb_message = QLabel("Ready")
-        sb.addWidget(self.sb_message)
+        self.sb_driver_btn = QPushButton("Driver: Checking...")
+        self.sb_driver_btn.setObjectName("FlatToolbarBtn")
+        self.sb_driver_btn.setStyleSheet("font-size: 11px; padding: 1px 8px;")
+        self.sb_driver_btn.clicked.connect(self._open_diagnostics)
+        sb.addWidget(self.sb_driver_btn)
 
-        self.sb_telemetry = QLabel("Driver: Checking... | CPU: 0.0%, 0.00 fps")
-        self.sb_telemetry.setStyleSheet("padding-right: 8px; font-weight: 600;")
+        self.sb_telemetry = QLabel("CPU: 0.0%, 0.00 fps")
+        self.sb_telemetry.setStyleSheet("padding-right: 10px; font-size: 11px;")
         sb.addPermanentWidget(self.sb_telemetry)
 
     def _build_tray_icon(self) -> None:
@@ -305,12 +342,12 @@ class PrismCamMainWindow(QMainWindow):
             self._tray: Optional[QSystemTrayIcon] = None
             return
         tray = QSystemTrayIcon(self.app_icon, self)
-        tray.setToolTip("PrismCam Studio")
+        tray.setToolTip("PrismCam Client")
         menu = QMenu()
-        act_show = menu.addAction("Show PrismCam")
+        act_show = menu.addAction("Show PrismCam Client")
         act_show.triggered.connect(self._restore_from_tray)
-        act_start = menu.addAction("Start / Stop Stream")
-        act_start.triggered.connect(self._toggle_selected_stream)
+        act_toggle = menu.addAction("Start / Stop Stream")
+        act_toggle.triggered.connect(self._toggle_selected_stream)
         menu.addSeparator()
         act_quit = menu.addAction("Exit")
         act_quit.triggered.connect(self._quit_app)
@@ -332,7 +369,7 @@ class PrismCamMainWindow(QMainWindow):
         self.activateWindow()
 
     # ------------------------------------------------------------------
-    # Source Helpers
+    # Source CRUD
     # ------------------------------------------------------------------
     def _selected_source_id(self) -> Optional[str]:
         sid = self.cfg.get("selected_source_id")
@@ -361,28 +398,34 @@ class PrismCamMainWindow(QMainWindow):
             return
         self.cfg["selected_source_id"] = source_id
         save_config(self.cfg)
-        self._last_frame_bgr = None
-        if self._source_status.get(source_id) != "connected":
-            self.shm_writer.set_standby()
-            self.preview_canvas.set_standby(
-                "Disconnected — Waiting for signal...",
-                "Click Start to stream this phone source.",
-            )
+        if not self._test_pattern_timer.isActive():
+            self._last_frame_bgr = None
+            if self._source_status.get(source_id) != "connected":
+                self.shm_writer.set_standby()
+                self.preview_canvas.set_standby()
         self._update_toolbar_state()
 
-    def _add_source(self) -> None:
-        template = make_default_source(
-            name=f"Phone {len(self.cfg['sources']) + 1}",
-            mode="wifi",
-            ip="192.168.1.10",
-            port=4747,
-        )
+    def _add_source(self, mode: str = "wifi") -> None:
+        default_name = f"Wi-Fi Phone {len(self.cfg['sources']) + 1}" if mode == "wifi" else f"USB Phone {len(self.cfg['sources']) + 1}"
+        default_ip = "192.168.1.10" if mode == "wifi" else "127.0.0.1"
+        template = make_default_source(name=default_name, mode=mode, ip=default_ip, port=4747)
         dlg = SourcePropertiesDialog(template, title="Add Phone Source", icon=self.app_icon, parent=self)
         if dlg.exec() == SourcePropertiesDialog.Accepted:
             new_src = dlg.get_updated_source()
             self.cfg["sources"].append(new_src)
             self.cfg["selected_source_id"] = new_src["id"]
             self._source_status[new_src["id"]] = "disconnected"
+            save_config(self.cfg)
+            self._reload_source_lists()
+            self._rebuild_hotkeys()
+
+    def _rename_source(self, source_id: str) -> None:
+        src = self._find_source(source_id)
+        if src is None:
+            return
+        new_name, ok = QInputDialog.getText(self, "Rename Source", "Source name:", text=src["name"])
+        if ok and new_name.strip():
+            src["name"] = new_name.strip()
             save_config(self.cfg)
             self._reload_source_lists()
             self._rebuild_hotkeys()
@@ -395,17 +438,11 @@ class PrismCamMainWindow(QMainWindow):
         if src is None:
             return
         if src.get("locked", False):
-            QMessageBox.information(self, "Source Locked", f"Unlock '{src['name']}' before deleting it.")
+            QMessageBox.information(self, "Source Locked", f"Unlock '{src['name']}' before removing it.")
             return
-        reply = QMessageBox.question(
-            self,
-            "Remove Source",
-            f"Remove '{src['name']}'?",
-            QMessageBox.Yes | QMessageBox.No,
-        )
+        reply = QMessageBox.question(self, "Remove Source", f"Remove '{src['name']}'?", QMessageBox.Yes | QMessageBox.No)
         if reply != QMessageBox.Yes:
             return
-
         self._stop_worker(source_id)
         self.cfg["sources"] = [s for s in self.cfg["sources"] if s["id"] != source_id]
         self._source_status.pop(source_id, None)
@@ -430,7 +467,6 @@ class PrismCamMainWindow(QMainWindow):
             src.update(updated)
             save_config(self.cfg)
             self._reload_source_lists()
-
             worker = self._workers.get(src["id"])
             if worker is not None:
                 if old_conn != new_conn:
@@ -460,16 +496,15 @@ class PrismCamMainWindow(QMainWindow):
             return
         src["visible"] = visible
         save_config(self.cfg)
-        if source_id == self._selected_source_id() and not visible:
+        if source_id == self._selected_source_id() and not visible and not self._test_pattern_timer.isActive():
             self.shm_writer.set_standby()
-            self.preview_canvas.set_standby("Source Hidden", "Click the eye icon to show this camera.")
+            self.preview_canvas.set_standby("Source Hidden", "Click the eye icon to display this camera.")
 
     def _on_source_lock_toggled(self, source_id: str, locked: bool) -> None:
         src = self._find_source(source_id)
-        if src is None:
-            return
-        src["locked"] = locked
-        save_config(self.cfg)
+        if src is not None:
+            src["locked"] = locked
+            save_config(self.cfg)
 
     def _on_audio_volume_changed(self, source_id: str, volume: int) -> None:
         src = self._find_source(source_id)
@@ -484,7 +519,7 @@ class PrismCamMainWindow(QMainWindow):
             save_config(self.cfg)
 
     # ------------------------------------------------------------------
-    # Single-Worker Stream Management & Strict Watchdog
+    # Stream Lifecycle + True Watchdog + 1-Click Test Pattern
     # ------------------------------------------------------------------
     def _toggle_selected_stream(self) -> None:
         sid = self._selected_source_id()
@@ -493,13 +528,14 @@ class PrismCamMainWindow(QMainWindow):
         if sid in self._workers:
             self._stop_worker(sid)
         else:
+            self._set_test_pattern_active(False)
             self._start_worker(sid)
 
     def _start_worker(self, source_id: str) -> None:
         src = self._find_source(source_id)
         if src is None:
             return
-        # Always stop/join any existing worker for this source first (prevents reconnect loops)
+        # Guarantee strictly ONE worker thread per source
         self._stop_worker(source_id)
 
         bind_ip = self.cfg.get("advanced", {}).get("bind_ip", "Default")
@@ -510,8 +546,6 @@ class PrismCamMainWindow(QMainWindow):
         self._workers[source_id] = worker
         self._source_status[source_id] = "reconnecting"
         self.sources_panel.update_status(source_id, "reconnecting")
-        if source_id == self._selected_source_id():
-            self.preview_canvas.set_standby("Connecting...", f"Waiting for first frame from {src['name']}")
         worker.start()
         self._update_toolbar_state()
 
@@ -532,15 +566,12 @@ class PrismCamMainWindow(QMainWindow):
         self._last_frame_time.pop(source_id, None)
         self.sources_panel.update_status(source_id, "disconnected")
 
-        if source_id == self._selected_source_id():
+        if source_id == self._selected_source_id() and not self._test_pattern_timer.isActive():
             self._last_frame_bgr = None
             self._rendered_fps = 0.0
             self._last_resolution = "--"
             self.shm_writer.set_standby()
-            self.preview_canvas.set_standby(
-                "Disconnected — Waiting for signal...",
-                "Click Start to resume streaming to PrismCam Video.",
-            )
+            self.preview_canvas.set_standby()
         self._update_toolbar_state()
 
     def _stop_all_workers(self) -> None:
@@ -555,6 +586,33 @@ class PrismCamMainWindow(QMainWindow):
         except Exception:
             return 1280, 720
 
+    def _set_test_pattern_active(self, enabled: bool) -> None:
+        if enabled:
+            self._test_pattern_tick = 0
+            self._test_pattern_timer.start(33)
+            self._on_worker_log("SYSTEM", f"[{time.strftime('%H:%M:%S')}] Test pattern started -> Local\\PrismCamVideoBuffer_v2")
+        else:
+            if self._test_pattern_timer.isActive():
+                self._test_pattern_timer.stop()
+                self._on_worker_log("SYSTEM", f"[{time.strftime('%H:%M:%S')}] Test pattern stopped")
+                if self._selected_source_id() not in self._workers:
+                    self.shm_writer.set_standby()
+                    self.preview_canvas.set_standby()
+                    self._rendered_fps = 0.0
+
+    def _tick_test_pattern(self) -> None:
+        tw, th = self._parse_base_resolution()
+        self._test_pattern_tick += 1
+        frame_bgr = generate_test_pattern_bgr(tw, th, self._test_pattern_tick)
+        self.shm_writer.write_frame_bgr(frame_bgr, target_w=tw, target_h=th)
+        self._last_frame_bgr = frame_bgr
+        self._rendered_fps = 30.0
+        if self.cfg["general"].get("preview_enabled", True):
+            rgb = np.ascontiguousarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+            rh, rw, ch = rgb.shape
+            qimg = QImage(rgb.data, rw, rh, ch * rw, QImage.Format_RGB888).copy()
+            self.preview_canvas.set_frame(qimg)
+
     def _on_frame_ready(
         self,
         source_id: str,
@@ -567,6 +625,7 @@ class PrismCamMainWindow(QMainWindow):
         if source_id not in self._workers:
             return
 
+        self._phone_frames_decoded += 1
         self._last_frame_time[source_id] = time.monotonic()
         self._source_status[source_id] = "connected"
         self.sources_panel.update_status(source_id, "connected")
@@ -583,18 +642,15 @@ class PrismCamMainWindow(QMainWindow):
         self._last_resolution = f"{width}x{height}"
         self._rendered_fps = fps
 
-        # Push directly to PrismCam Video DirectShow driver at selected Base Resolution
-        target_w, target_h = self._parse_base_resolution()
-        self.shm_writer.write_frame_bgr(frame_bgr, target_w=target_w, target_h=target_h)
+        tw, th = self._parse_base_resolution()
+        self.shm_writer.write_frame_bgr(frame_bgr, target_w=tw, target_h=th)
 
-        # Convert safely to QImage with .copy() to prevent GC black-frame glitches
         if self.cfg["general"].get("preview_enabled", True):
             rgb = np.ascontiguousarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
             rh, rw, ch = rgb.shape
             qimg = QImage(rgb.data, rw, rh, ch * rw, QImage.Format_RGB888).copy()
             self.preview_canvas.set_frame(qimg)
 
-        self.sb_message.setText(f"Streaming {width}x{height} • {bitrate_mbps:.1f} Mbps")
         self._update_toolbar_state()
 
     def _on_worker_status_changed(self, source_id: str, state: str, detail: str) -> None:
@@ -603,18 +659,16 @@ class PrismCamMainWindow(QMainWindow):
         self._source_status[source_id] = state
         self.sources_panel.update_status(source_id, state)
 
-        if source_id == self._selected_source_id():
+        if source_id == self._selected_source_id() and not self._test_pattern_timer.isActive():
             if state == "disconnected":
                 self._rendered_fps = 0.0
                 self._last_resolution = "--"
                 self._last_frame_bgr = None
                 self.shm_writer.set_standby()
-                self.preview_canvas.set_standby("Disconnected — Waiting for signal...", detail)
+                self.preview_canvas.set_standby()
             elif state == "reconnecting":
                 self._rendered_fps = 0.0
                 self.shm_writer.set_standby()
-                self.preview_canvas.set_standby("Reconnecting...", detail)
-            self.sb_message.setText(detail)
             self._update_toolbar_state()
 
     def _on_worker_log(self, source_id: str, line: str) -> None:
@@ -627,48 +681,43 @@ class PrismCamMainWindow(QMainWindow):
     def _tick_watchdog_and_meters(self) -> None:
         now = time.monotonic()
         sel_id = self._selected_source_id()
-
-        # UI-side safety watchdog guarantees status never lies as "Connected"
         for sid, status in list(self._source_status.items()):
-            if status == "connected":
-                last_t = self._last_frame_time.get(sid, 0.0)
-                if (now - last_t) > WATCHDOG_UI_TIMEOUT_SEC:
-                    self._source_status[sid] = "disconnected"
-                    self.sources_panel.update_status(sid, "disconnected")
-                    if sid == sel_id:
-                        self._rendered_fps = 0.0
-                        self.shm_writer.set_standby()
-                        self.preview_canvas.set_standby(
-                            "Disconnected — Waiting for signal...",
-                            "No video frames received for 2.5 seconds.",
-                        )
-                        self._update_toolbar_state()
+            if status == "connected" and (now - self._last_frame_time.get(sid, 0.0)) > WATCHDOG_UI_TIMEOUT_SEC:
+                self._source_status[sid] = "disconnected"
+                self.sources_panel.update_status(sid, "disconnected")
+                if sid == sel_id and not self._test_pattern_timer.isActive():
+                    self._rendered_fps = 0.0
+                    self._last_frame_bgr = None
+                    self.shm_writer.set_standby()
+                    self.preview_canvas.set_standby()
+                    self._update_toolbar_state()
 
-        decay = str(self.cfg.get("audio", {}).get("decay_rate", "Medium"))
-        # Standby levels (-60 dB) until Android exposes an audio PCM endpoint
+        decay = str(self.cfg.get("audio", {}).get("decay_rate", "Fast"))
         self.audio_mixer.tick_meters(decay_rate=decay, active_levels_db={})
 
     def _tick_telemetry(self) -> None:
-        ok, _msg = get_driver_status()
-        self._driver_ok = ok
-        drv_txt = "Active" if ok else "Missing"
+        drv_ok, _msg = get_driver_status()
+        self.sb_driver_btn.setText("Driver: Active" if drv_ok else "Driver: Missing")
+        self.sb_driver_btn.setStyleSheet(
+            f"font-size: 11px; padding: 1px 8px; color: {'#22C55E' if drv_ok else '#F59E0B'};"
+        )
         cpu = 0.0
         if self._process is not None:
             try:
                 cpu = self._process.cpu_percent(None)
             except Exception:
                 cpu = 0.0
-        self.sb_telemetry.setText(f"Driver: {drv_txt} | CPU: {cpu:.1f}%, {self._rendered_fps:.2f} fps")
+        self.sb_telemetry.setText(f"CPU: {cpu:.1f}%, {self._rendered_fps:.2f} fps")
 
     def _update_toolbar_state(self) -> None:
         src = self._find_source(self._selected_source_id())
         if src is None:
-            self.tb_source_label.setText("No Source Selected")
-            self.tb_status_badge.setText("● Disconnected")
-            self.tb_status_badge.setStyleSheet("color: #EF4444; font-weight: 600; font-size: 12px;")
+            self.tb_source_label.setText("No source selected")
+            self.tb_status_label.setText("● Disconnected")
+            self.tb_status_label.setStyleSheet("color: #EF4444; font-size: 11px; font-weight: 600;")
             self.start_stop_btn.setText("Start")
             self.start_stop_btn.setObjectName("AccentButton")
-            self._refresh_button_style(self.start_stop_btn)
+            self._restyle(self.start_stop_btn)
             return
 
         sid = src["id"]
@@ -677,43 +726,36 @@ class PrismCamMainWindow(QMainWindow):
         running = sid in self._workers
 
         if state == "connected":
-            self.tb_status_badge.setText(f"● Connected • {self._last_resolution} • {self._rendered_fps:.0f} FPS")
-            self.tb_status_badge.setStyleSheet("color: #22C55E; font-weight: 600; font-size: 12px;")
+            self.tb_status_label.setText(f"● Connected • {self._last_resolution} • {self._rendered_fps:.0f} fps")
+            self.tb_status_label.setStyleSheet("color: #22C55E; font-size: 11px; font-weight: 600;")
         elif state == "reconnecting":
-            self.tb_status_badge.setText("● Reconnecting...")
-            self.tb_status_badge.setStyleSheet("color: #F59E0B; font-weight: 600; font-size: 12px;")
+            self.tb_status_label.setText("● Reconnecting...")
+            self.tb_status_label.setStyleSheet("color: #F59E0B; font-size: 11px; font-weight: 600;")
         else:
-            self.tb_status_badge.setText("● Disconnected")
-            self.tb_status_badge.setStyleSheet("color: #EF4444; font-weight: 600; font-size: 12px;")
+            self.tb_status_label.setText("● Disconnected")
+            self.tb_status_label.setStyleSheet("color: #EF4444; font-size: 11px; font-weight: 600;")
 
-        if running:
-            self.start_stop_btn.setText("Stop")
-            self.start_stop_btn.setObjectName("StopButton")
-        else:
-            self.start_stop_btn.setText("Start")
-            self.start_stop_btn.setObjectName("AccentButton")
-        self._refresh_button_style(self.start_stop_btn)
+        self.start_stop_btn.setText("Stop" if running else "Start")
+        self.start_stop_btn.setObjectName("StopButton" if running else "AccentButton")
+        self._restyle(self.start_stop_btn)
 
-    def _refresh_button_style(self, btn: QPushButton) -> None:
-        btn.style().unpolish(btn)
-        btn.style().polish(btn)
+    def _restyle(self, widget: QWidget) -> None:
+        widget.style().unpolish(widget)
+        widget.style().polish(widget)
 
     # ------------------------------------------------------------------
-    # Actions, Screenshot, Settings, Hotkeys & View Toggles
+    # Actions, Settings, Hotkeys & View Toggles
     # ------------------------------------------------------------------
-    def _take_screenshot(self) -> None:
+    def _take_screenshot(self, source_only: bool = False) -> None:
         if self._last_frame_bgr is None:
-            QMessageBox.information(self, "Screenshot", "No live video frame available yet.")
+            QMessageBox.information(self, "Screenshot", "No live frame available yet.")
             return
         out_dir = Path(self.cfg["general"].get("screenshots_dir", "."))
         out_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        out_path = out_dir / f"PrismCam_{stamp}.png"
-        ok = cv2.imwrite(str(out_path), self._last_frame_bgr)
-        if ok:
-            self.sb_message.setText(f"Saved screenshot: {out_path.name}")
-        else:
-            QMessageBox.warning(self, "Screenshot", f"Failed to save screenshot to:\n{out_path}")
+        tag = "Source" if source_only else "Output"
+        out_path = out_dir / f"PrismCam_{tag}_{stamp}.png"
+        cv2.imwrite(str(out_path), self._last_frame_bgr)
 
     def _open_settings(self, initial_tab: int = 0) -> None:
         dlg = SettingsDialog(self.cfg, icon=self.app_icon, initial_tab=initial_tab, parent=self)
@@ -727,26 +769,18 @@ class PrismCamMainWindow(QMainWindow):
         self._rebuild_hotkeys()
 
     def _apply_theme_and_preferences(self, initial: bool = False) -> None:
-        theme = str(self.cfg["general"].get("theme", "Prism Dark"))
+        theme = str(self.cfg["general"].get("theme", "Rachni"))
         QApplication.instance().setStyleSheet(build_stylesheet(theme))
-        palette = get_theme_palette(theme)
-        self.preview_canvas.set_theme_accent(palette["accent"])
 
-        # Window flags: Always On Top
         aot = bool(self.cfg["general"].get("always_on_top", False))
         if not initial:
             self._set_always_on_top_flag(aot)
         elif aot:
             self.setWindowFlag(Qt.WindowStaysOnTopHint, True)
 
-        # Hide from screen capture (WDA_EXCLUDEFROMCAPTURE)
-        hide_cap = bool(self.cfg["general"].get("hide_from_capture", False))
-        apply_window_capture_exclusion(int(self.winId()), hide_cap)
-
-        # Process priority
+        apply_window_capture_exclusion(int(self.winId()), bool(self.cfg["general"].get("hide_from_capture", False)))
         apply_process_priority(str(self.cfg["advanced"].get("process_priority", "Normal")))
 
-        # Dock visibility
         self.toolbar_frame.setVisible(bool(self.cfg["general"].get("show_controls", True)))
         self.audio_mixer.setVisible(bool(self.cfg["general"].get("show_audio_mixer", True)))
         self.statusBar().setVisible(bool(self.cfg["general"].get("show_status_bar", True)))
@@ -764,10 +798,7 @@ class PrismCamMainWindow(QMainWindow):
         self._set_always_on_top_flag(checked)
 
     def _toggle_fullscreen(self, checked: bool) -> None:
-        if checked:
-            self.showFullScreen()
-        else:
-            self.showNormal()
+        self.showFullScreen() if checked else self.showNormal()
 
     def _toggle_controls_bar(self, checked: bool) -> None:
         self.cfg["general"]["show_controls"] = checked
@@ -784,28 +815,22 @@ class PrismCamMainWindow(QMainWindow):
         save_config(self.cfg)
         self.statusBar().setVisible(checked)
 
-    def _toggle_preview(self) -> None:
-        cur = bool(self.cfg["general"].get("preview_enabled", True))
-        self.cfg["general"]["preview_enabled"] = not cur
+    def _set_preview_enabled(self, enabled: bool) -> None:
+        self.cfg["general"]["preview_enabled"] = enabled
         save_config(self.cfg)
-        self.preview_canvas.set_preview_enabled(not cur)
+        self.preview_canvas.set_preview_enabled(enabled)
 
     def _reset_ui(self) -> None:
         self.cfg["general"].update(
-            {
-                "show_controls": True,
-                "show_audio_mixer": True,
-                "show_status_bar": True,
-                "preview_enabled": True,
-            }
+            {"show_controls": True, "show_audio_mixer": True, "show_status_bar": True, "preview_enabled": True}
         )
         save_config(self.cfg)
         self.act_show_controls.setChecked(True)
         self.act_show_mixer.setChecked(True)
         self.act_show_status.setChecked(True)
         self.preview_canvas.set_preview_enabled(True)
-        self.main_splitter.setSizes([490, 200])
-        self.bottom_splitter.setSizes([380, 720])
+        self.main_splitter.setSizes([520, 170])
+        self.bottom_splitter.setSizes([300, 740])
 
     def _open_driver_installer(self) -> None:
         ok, msg = launch_driver_installer("Install_Driver.bat")
@@ -813,17 +838,32 @@ class PrismCamMainWindow(QMainWindow):
             QMessageBox.information(self, "Driver Installer", msg)
 
     def _open_diagnostics(self) -> None:
-        dlg = DiagnosticsDialog(lambda: list(self._diag_logs), icon=self.app_icon, parent=self)
+        def stats_provider() -> dict[str, Any]:
+            hb, active = self.shm_writer.read_reader_heartbeat()
+            return {
+                "decoded": self._phone_frames_decoded,
+                "written": self.shm_writer.frames_written,
+                "heartbeat": hb,
+                "reader_active": active,
+            }
+
+        dlg = DiagnosticsDialog(
+            stats_provider=stats_provider,
+            logs_provider=lambda: list(self._diag_logs),
+            is_test_pattern_active=lambda: self._test_pattern_timer.isActive(),
+            on_toggle_test_pattern=self._set_test_pattern_active,
+            icon=self.app_icon,
+            parent=self,
+        )
         dlg.exec()
 
     def _show_about(self) -> None:
         QMessageBox.about(
             self,
-            "About PrismCam Studio",
-            "<h3>PrismCam Studio (Portable)</h3>"
-            "<p>Zero-watermark, ultra-low-latency Mobile-to-PC Virtual Webcam suite.</p>"
-            "<p>Virtual Camera Device: <b>PrismCam Video</b> (DirectShow x64/x86)</p>"
-            "<p>Supports Wi-Fi LAN &amp; USB (Bundled ADB) MJPEG streaming.</p>",
+            "About PrismCam",
+            "<h3>PrismCam Client (Portable)</h3>"
+            "<p>Rachni Studio UI • DirectShow <b>PrismCam Video</b> (RGB32 + Shared Memory v2)</p>"
+            "<p>Wi-Fi LAN &amp; USB (Bundled ADB) zero-watermark virtual webcam suite.</p>",
         )
 
     def _rebuild_hotkeys(self) -> None:
@@ -852,8 +892,10 @@ class PrismCamMainWindow(QMainWindow):
             hk.get("stop_virtual_cam", ""),
             lambda: self._stop_worker(self._selected_source_id()) if self._selected_source_id() else None,
         )
-        register(hk.get("toggle_preview", ""), self._toggle_preview)
-        register(hk.get("screenshot", ""), self._take_screenshot)
+        register(hk.get("enable_preview", ""), lambda: self._set_preview_enabled(True))
+        register(hk.get("disable_preview", ""), lambda: self._set_preview_enabled(False))
+        register(hk.get("screenshot_output", ""), lambda: self._take_screenshot(False))
+        register(hk.get("screenshot_source", ""), lambda: self._take_screenshot(True))
 
         for full_key, seq in hk.get("sources", {}).items():
             if not seq or not full_key.startswith("src:"):
@@ -865,9 +907,6 @@ class PrismCamMainWindow(QMainWindow):
             vis = action == "show"
             register(seq, lambda s=sid, v=vis: self._on_source_visibility_toggled(s, v))
 
-    # ------------------------------------------------------------------
-    # Window Events & Clean Shutdown
-    # ------------------------------------------------------------------
     def changeEvent(self, event) -> None:  # noqa: N802
         super().changeEvent(event)
         if (
@@ -883,6 +922,7 @@ class PrismCamMainWindow(QMainWindow):
             self.hide()
             event.ignore()
             return
+        self._test_pattern_timer.stop()
         self._stop_all_workers()
         self.shm_writer.close()
         if self._tray is not None:

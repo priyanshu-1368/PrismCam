@@ -85,6 +85,9 @@ STDMETHODIMP PrismCamFilter::Stop() {
 }
 
 STDMETHODIMP PrismCamFilter::Pause() {
+    if (m_pPin && m_pPin->IsConnected()) {
+        m_pPin->CommitAllocator();
+    }
     std::lock_guard<std::mutex> lock(m_mutex);
     m_state = State_Paused;
     return S_OK;

@@ -16,7 +16,7 @@ namespace prismcam {
 
 PrismCamOutputPin::PrismCamOutputPin(PrismCamFilter* pFilter)
     : m_pFilter(pFilter) {
-    InitRgb24MediaType(&m_mediaType, m_width, m_height, m_fps);
+    InitVideoMediaType(&m_mediaType, m_width, m_height, m_fps, m_bitCount);
     m_hasMediaType = true;
 }
 
@@ -32,7 +32,7 @@ PrismCamOutputPin::~PrismCamOutputPin() {
 }
 
 // ---------------------------------------------------------------------------
-// IUnknown (delegated to owning filter)
+// IUnknown
 // ---------------------------------------------------------------------------
 
 STDMETHODIMP PrismCamOutputPin::QueryInterface(REFIID riid, void** ppv) {
@@ -148,31 +148,41 @@ STDMETHODIMP PrismCamOutputPin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* 
     }
 
     std::vector<AM_MEDIA_TYPE> candidates;
-    auto pushCandidate = [&](int w, int h, int fps) {
+    auto pushCandidate = [&](int w, int h, int fps, int bpp) {
         AM_MEDIA_TYPE mt{};
-        InitRgb24MediaType(&mt, w, h, fps);
+        InitVideoMediaType(&mt, w, h, fps, bpp);
         if (mt.pbFormat) {
             candidates.push_back(mt);
         }
     };
 
     if (pmt && pmt->majortype != GUID_NULL) {
-        int w = 0, h = 0, fps = 30;
-        if (ExtractVideoInfo(pmt, w, h, fps)) {
+        int w = 0, h = 0, fps = 30, bpp = 32;
+        bool topDown = false;
+        if (ExtractVideoInfo(pmt, w, h, fps, bpp, topDown)) {
             AM_MEDIA_TYPE copy{};
             if (SUCCEEDED(CopyMediaTypeFields(&copy, pmt))) {
                 candidates.push_back(copy);
             }
-        } else if (pmt->majortype == MEDIATYPE_Video &&
-                   (pmt->subtype == MEDIASUBTYPE_RGB24 || pmt->subtype == GUID_NULL)) {
-            pushCandidate(m_width, m_height, m_fps);
+        } else if (pmt->majortype == MEDIATYPE_Video) {
+            if (pmt->subtype == MEDIASUBTYPE_RGB32 || pmt->subtype == GUID_NULL) {
+                pushCandidate(m_width, m_height, m_fps, 32);
+            }
+            if (pmt->subtype == MEDIASUBTYPE_RGB24 || pmt->subtype == GUID_NULL) {
+                pushCandidate(m_width, m_height, m_fps, 24);
+            }
         }
     } else {
-        pushCandidate(m_width, m_height, m_fps);
+        pushCandidate(m_width, m_height, m_fps, m_bitCount);
         for (int i = 0; i < kNumSupportedPresets; ++i) {
             const auto& preset = kSupportedPresets[i];
-            if (preset.width == m_width && preset.height == m_height) continue;
-            pushCandidate(preset.width, preset.height, preset.fps);
+            if (preset.width == m_width &&
+                preset.height == m_height &&
+                preset.fps == m_fps &&
+                preset.bitCount == m_bitCount) {
+                continue;
+            }
+            pushCandidate(preset.width, preset.height, preset.fps, preset.bitCount);
         }
     }
 
@@ -185,18 +195,14 @@ STDMETHODIMP PrismCamOutputPin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* 
             if (SUCCEEDED(hr) && pMemInput) {
                 hr = NegotiateAllocator(pMemInput, candidate);
                 if (SUCCEEDED(hr)) {
-                    int w = m_width, h = m_height, fps = m_fps;
-                    ExtractVideoInfo(&candidate, w, h, fps);
+                    int w = m_width, h = m_height, fps = m_fps, bpp = m_bitCount;
+                    bool topDown = false;
+                    ExtractVideoInfo(&candidate, w, h, fps, bpp, topDown);
                     m_width = w;
                     m_height = h;
                     m_fps = fps;
-
-                    if (candidate.pbFormat && candidate.cbFormat >= sizeof(VIDEOINFOHEADER)) {
-                        const auto* pvi = reinterpret_cast<const VIDEOINFOHEADER*>(candidate.pbFormat);
-                        m_topDown = (pvi->bmiHeader.biHeight < 0);
-                    } else {
-                        m_topDown = false;
-                    }
+                    m_bitCount = bpp;
+                    m_topDown = topDown;
 
                     if (m_hasMediaType) {
                         FreeMediaTypeFields(m_mediaType);
@@ -223,7 +229,7 @@ STDMETHODIMP PrismCamOutputPin::Connect(IPin* pReceivePin, const AM_MEDIA_TYPE* 
 }
 
 STDMETHODIMP PrismCamOutputPin::ReceiveConnection(IPin*, const AM_MEDIA_TYPE*) {
-    return E_UNEXPECTED; // Output pin never receives incoming connections
+    return E_UNEXPECTED;
 }
 
 STDMETHODIMP PrismCamOutputPin::Disconnect() {
@@ -286,8 +292,9 @@ STDMETHODIMP PrismCamOutputPin::QueryId(LPWSTR* Id) {
 }
 
 STDMETHODIMP PrismCamOutputPin::QueryAccept(const AM_MEDIA_TYPE* pmt) {
-    int w = 0, h = 0, fps = 30;
-    return ExtractVideoInfo(pmt, w, h, fps) ? S_OK : S_FALSE;
+    int w = 0, h = 0, fps = 30, bpp = 32;
+    bool topDown = false;
+    return ExtractVideoInfo(pmt, w, h, fps, bpp, topDown) ? S_OK : S_FALSE;
 }
 
 STDMETHODIMP PrismCamOutputPin::EnumMediaTypes(IEnumMediaTypes** ppEnum) {
@@ -297,14 +304,19 @@ STDMETHODIMP PrismCamOutputPin::EnumMediaTypes(IEnumMediaTypes** ppEnum) {
     {
         std::lock_guard<std::mutex> lock(m_mutex);
         AM_MEDIA_TYPE pref{};
-        InitRgb24MediaType(&pref, m_width, m_height, m_fps);
+        InitVideoMediaType(&pref, m_width, m_height, m_fps, m_bitCount);
         types.push_back(pref);
 
         for (int i = 0; i < kNumSupportedPresets; ++i) {
             const auto& preset = kSupportedPresets[i];
-            if (preset.width == m_width && preset.height == m_height) continue;
+            if (preset.width == m_width &&
+                preset.height == m_height &&
+                preset.fps == m_fps &&
+                preset.bitCount == m_bitCount) {
+                continue;
+            }
             AM_MEDIA_TYPE mt{};
-            InitRgb24MediaType(&mt, preset.width, preset.height, preset.fps);
+            InitVideoMediaType(&mt, preset.width, preset.height, preset.fps, preset.bitCount);
             types.push_back(mt);
         }
     }
@@ -344,8 +356,9 @@ STDMETHODIMP PrismCamOutputPin::NewSegment(REFERENCE_TIME, REFERENCE_TIME, doubl
 
 STDMETHODIMP PrismCamOutputPin::SetFormat(AM_MEDIA_TYPE* pmt) {
     if (!pmt) return E_POINTER;
-    int w = 0, h = 0, fps = 30;
-    if (!ExtractVideoInfo(pmt, w, h, fps)) {
+    int w = 0, h = 0, fps = 30, bpp = 32;
+    bool topDown = false;
+    if (!ExtractVideoInfo(pmt, w, h, fps, bpp, topDown)) {
         return VFW_E_TYPE_NOT_ACCEPTED;
     }
 
@@ -357,17 +370,13 @@ STDMETHODIMP PrismCamOutputPin::SetFormat(AM_MEDIA_TYPE* pmt) {
     m_width = w;
     m_height = h;
     m_fps = fps;
-    if (pmt->pbFormat && pmt->cbFormat >= sizeof(VIDEOINFOHEADER)) {
-        const auto* pvi = reinterpret_cast<const VIDEOINFOHEADER*>(pmt->pbFormat);
-        m_topDown = (pvi->bmiHeader.biHeight < 0);
-    } else {
-        m_topDown = false;
-    }
+    m_bitCount = bpp;
+    m_topDown = topDown;
 
     if (m_hasMediaType) {
         FreeMediaTypeFields(m_mediaType);
     }
-    InitRgb24MediaType(&m_mediaType, m_width, m_height, m_fps);
+    InitVideoMediaType(&m_mediaType, m_width, m_height, m_fps, m_bitCount);
     m_hasMediaType = true;
     return S_OK;
 }
@@ -378,7 +387,7 @@ STDMETHODIMP PrismCamOutputPin::GetFormat(AM_MEDIA_TYPE** ppmt) {
 
     auto* pmt = static_cast<AM_MEDIA_TYPE*>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
     if (!pmt) return E_OUTOFMEMORY;
-    InitRgb24MediaType(pmt, m_width, m_height, m_fps);
+    InitVideoMediaType(pmt, m_width, m_height, m_fps, m_bitCount);
     if (!pmt->pbFormat) {
         CoTaskMemFree(pmt);
         return E_OUTOFMEMORY;
@@ -402,14 +411,14 @@ STDMETHODIMP PrismCamOutputPin::GetStreamCaps(int iIndex, AM_MEDIA_TYPE** ppmt, 
     const auto& preset = kSupportedPresets[iIndex];
     auto* pmt = static_cast<AM_MEDIA_TYPE*>(CoTaskMemAlloc(sizeof(AM_MEDIA_TYPE)));
     if (!pmt) return E_OUTOFMEMORY;
-    InitRgb24MediaType(pmt, preset.width, preset.height, preset.fps);
+    InitVideoMediaType(pmt, preset.width, preset.height, preset.fps, preset.bitCount);
     if (!pmt->pbFormat) {
         CoTaskMemFree(pmt);
         return E_OUTOFMEMORY;
     }
 
     auto* pCaps = reinterpret_cast<VIDEO_STREAM_CONFIG_CAPS*>(pSCC);
-    FillStreamConfigCaps(pCaps, preset.width, preset.height, preset.fps);
+    FillStreamConfigCaps(pCaps, preset.width, preset.height, preset.fps, preset.bitCount);
     *ppmt = pmt;
     return S_OK;
 }
@@ -486,6 +495,21 @@ STDMETHODIMP PrismCamOutputPin::SetSink(IQualityControl*) {
 // Streaming loop
 // ---------------------------------------------------------------------------
 
+void PrismCamOutputPin::CommitAllocator() {
+    IMemAllocator* pAlloc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (m_pAllocator) {
+            pAlloc = m_pAllocator;
+            pAlloc->AddRef();
+        }
+    }
+    if (pAlloc) {
+        pAlloc->Commit();
+        pAlloc->Release();
+    }
+}
+
 void PrismCamOutputPin::StartStreaming() {
     if (m_streaming.exchange(true)) {
         return;
@@ -522,7 +546,7 @@ void PrismCamOutputPin::StopStreaming() {
         }
     }
     if (pAlloc) {
-        pAlloc->Decommit(); // Unblocks any pending GetBuffer()
+        pAlloc->Decommit();
         pAlloc->Release();
     }
 
@@ -532,7 +556,6 @@ void PrismCamOutputPin::StopStreaming() {
 }
 
 void PrismCamOutputPin::StreamThreadProc() {
-    // COM apartment initialization for downstream DirectShow calls
     const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
     IMemInputPin* pMemInput = nullptr;
@@ -540,6 +563,7 @@ void PrismCamOutputPin::StreamThreadProc() {
     int width = 1280;
     int height = 720;
     int fps = 30;
+    int bitCount = 32;
     bool topDown = false;
 
     {
@@ -551,15 +575,18 @@ void PrismCamOutputPin::StreamThreadProc() {
         width = m_width;
         height = m_height;
         fps = m_fps > 0 ? m_fps : 30;
+        bitCount = m_bitCount;
         topDown = m_topDown;
     }
 
     if (pMemInput && pAlloc) {
-        const long frameBytes = static_cast<long>(width * height * 3);
-        const REFERENCE_TIME frameDurationRt = 10000000LL / fps;
+        const int bpp = (bitCount == 24) ? 3 : 4;
+        const long frameBytes = static_cast<long>(width * height * bpp);
+        const REFERENCE_TIME frameDurationRt = (fps == 60) ? 166666LL : (10000000LL / fps);
         const auto frameInterval = std::chrono::microseconds(1000000 / fps);
         auto nextFrameTime = std::chrono::steady_clock::now();
         REFERENCE_TIME sampleStart = 0;
+        bool firstFrame = true;
 
         while (m_streaming.load(std::memory_order_acquire)) {
             IMediaSample* pSample = nullptr;
@@ -574,18 +601,19 @@ void PrismCamOutputPin::StreamThreadProc() {
             if (SUCCEEDED(pSample->GetPointer(&pData)) && pData != nullptr) {
                 const long bufSize = pSample->GetSize();
                 if (bufSize >= frameBytes) {
-                    m_shmReader.ReadFrame(pData, width, height, topDown);
+                    m_shmReader.ReadFrame(pData, width, height, bitCount, topDown);
                     pSample->SetActualDataLength(frameBytes);
 
                     REFERENCE_TIME sampleEnd = sampleStart + frameDurationRt;
                     pSample->SetTime(&sampleStart, &sampleEnd);
                     pSample->SetSyncPoint(TRUE);
+                    pSample->SetDiscontinuity(firstFrame ? TRUE : FALSE);
+                    firstFrame = false;
                     sampleStart = sampleEnd;
 
                     if (m_streaming.load(std::memory_order_acquire)) {
                         const HRESULT hrRecv = pMemInput->Receive(pSample);
                         if (hrRecv == S_FALSE || FAILED(hrRecv)) {
-                            // Downstream graph requested stop or rejected sample
                             pSample->Release();
                             std::this_thread::sleep_for(std::chrono::milliseconds(10));
                             continue;

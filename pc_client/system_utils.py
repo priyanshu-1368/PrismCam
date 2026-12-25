@@ -104,6 +104,36 @@ def get_driver_status() -> tuple[bool, str]:
     return False, "Driver not registered. Run Install_Driver.bat as Administrator."
 
 
+def get_driver_arch_status() -> dict[str, bool]:
+    """Reports separate x64 and x86 COM CLSID registrations."""
+    result = {"x64": False, "x86": False}
+    if not IS_WINDOWS or winreg is None:
+        return result
+    if hasattr(winreg, "KEY_WOW64_64KEY"):
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CLASSES_ROOT,
+                rf"CLSID\{DRIVER_CLSID}\InprocServer32",
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_64KEY,
+            ):
+                result["x64"] = True
+        except OSError:
+            pass
+    if hasattr(winreg, "KEY_WOW64_32KEY"):
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CLASSES_ROOT,
+                rf"CLSID\{DRIVER_CLSID}\InprocServer32",
+                0,
+                winreg.KEY_READ | winreg.KEY_WOW64_32KEY,
+            ):
+                result["x86"] = True
+        except OSError:
+            pass
+    return result
+
+
 def find_driver_installer(name: str = "Install_Driver.bat") -> Optional[Path]:
     candidates = [
         get_app_base_dir() / name,

@@ -64,7 +64,7 @@ def default_config() -> dict[str, Any]:
     return {
         "general": {
             "language": "English",
-            "theme": "Prism Dark",       # "Prism Dark" | "Prism Lime"
+            "theme": "Rachni",           # "Rachni" | "Prism Lime"
             "screenshots_dir": get_default_screenshots_dir(),
             "hide_from_capture": False,
             "minimize_to_tray_on_start": False,
@@ -88,16 +88,18 @@ def default_config() -> dict[str, Any]:
         },
         "advanced": {
             "process_priority": "Normal",   # "Normal" | "Above Normal" | "High"
-            "renderer": "Qt Software",      # "Qt Software" | "OpenGL"
+            "renderer": "Direct3D 11",      # "Direct3D 11" | "OpenGL"
             "bind_ip": "Default",
         },
         "hotkeys": {
             "show_window": "",
             "hide_window": "",
-            "start_virtual_cam": "Ctrl+Shift+S",
-            "stop_virtual_cam": "Ctrl+Shift+X",
-            "toggle_preview": "Ctrl+Shift+P",
-            "screenshot": "Ctrl+Shift+C",
+            "start_virtual_cam": "",
+            "stop_virtual_cam": "",
+            "enable_preview": "",
+            "disable_preview": "",
+            "screenshot_output": "",
+            "screenshot_source": "",
             "sources": {},
         },
         "sources": [wifi_src, usb_src],

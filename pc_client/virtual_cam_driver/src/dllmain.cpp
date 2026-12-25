@@ -151,15 +151,17 @@ HRESULT RegisterDirectShowFilter() {
         reinterpret_cast<void**>(&pMapper)
     );
     if (SUCCEEDED(hr) && pMapper) {
-        REGPINTYPES pinTypes{};
-        pinTypes.clsMajorType = &MEDIATYPE_Video;
-        pinTypes.clsMinorType = &MEDIASUBTYPE_RGB24;
+        REGPINTYPES pinTypes[2]{};
+        pinTypes[0].clsMajorType = &MEDIATYPE_Video;
+        pinTypes[0].clsMinorType = &MEDIASUBTYPE_RGB32;
+        pinTypes[1].clsMajorType = &MEDIATYPE_Video;
+        pinTypes[1].clsMinorType = &MEDIASUBTYPE_RGB24;
 
         REGFILTERPINS2 regPin{};
         regPin.dwFlags = REG_PINFLAG_B_OUTPUT;
         regPin.cInstances = 1;
-        regPin.nMediaTypes = 1;
-        regPin.lpMediaType = &pinTypes;
+        regPin.nMediaTypes = 2;
+        regPin.lpMediaType = pinTypes;
         regPin.nMediums = 0;
         regPin.lpMedium = nullptr;
         regPin.clsPinCategory = &PIN_CATEGORY_CAPTURE;

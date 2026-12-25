@@ -1,6 +1,6 @@
 """
 Rock-solid native Python MJPEG stream worker (QThread).
-Replaces cv2.VideoCapture completely to eliminate black video, endless reconnect loops,
+Uses persistent HTTP sockets to eliminate black video, endless reconnect loops,
 and false "Connected" states.
 
 Matches Android MjpegHttpServer.kt routes:
