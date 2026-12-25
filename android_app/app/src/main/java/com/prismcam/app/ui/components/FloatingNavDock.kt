@@ -32,12 +32,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.prismcam.app.model.AppTab
-import com.prismcam.app.ui.theme.BentoBorder
 import com.prismcam.app.ui.theme.GlassBorder
 import com.prismcam.app.ui.theme.GlassOverlayHeavy
-import com.prismcam.app.ui.theme.LimeAccent
-import com.prismcam.app.ui.theme.TextPrimary
-import com.prismcam.app.ui.theme.TextSecondary
+import com.prismcam.app.ui.theme.LocalPrismColors
 
 @Composable
 fun FloatingNavDock(
@@ -80,12 +77,13 @@ private fun DockItem(
     selected: Boolean,
     onClick: () -> Unit
 ) {
+    val palette = LocalPrismColors.current
     val bgColor by animateColorAsState(
-        targetValue = if (selected) Color(0xFF282E2B) else Color.Transparent,
+        targetValue = if (selected) palette.surface else Color.Transparent,
         label = "dockBg"
     )
     val tint by animateColorAsState(
-        targetValue = if (selected) TextPrimary else TextSecondary,
+        targetValue = if (selected) palette.textPrimary else palette.textSecondary,
         label = "dockTint"
     )
     val interactionSource = remember { MutableInteractionSource() }
@@ -97,7 +95,7 @@ private fun DockItem(
             .clip(CircleShape)
             .background(bgColor)
             .then(
-                if (selected) Modifier.border(1.dp, BentoBorder, CircleShape) else Modifier
+                if (selected) Modifier.border(1.dp, palette.border, CircleShape) else Modifier
             )
             .clickable(
                 interactionSource = interactionSource,
@@ -118,7 +116,7 @@ private fun DockItem(
                 modifier = Modifier
                     .size(width = if (selected) 14.dp else 4.dp, height = 3.dp)
                     .clip(CircleShape)
-                    .background(if (selected) LimeAccent else Color.Transparent)
+                    .background(if (selected) palette.accent else Color.Transparent)
             )
         }
     }

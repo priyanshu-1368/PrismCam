@@ -588,12 +588,15 @@ void PrismCamOutputPin::StreamThreadProc() {
         REFERENCE_TIME sampleStart = 0;
         bool firstFrame = true;
 
+        // Low-CPU high-resolution waitable timer (avoids spin-waiting inside OBS/Zoom/Discord)
+        HANDLE hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+
         while (m_streaming.load(std::memory_order_acquire)) {
             IMediaSample* pSample = nullptr;
             const HRESULT hrBuf = pAlloc->GetBuffer(&pSample, nullptr, nullptr, 0);
             if (FAILED(hrBuf) || !pSample) {
                 if (!m_streaming.load(std::memory_order_acquire)) break;
-                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+                Sleep(5);
                 continue;
             }
 
@@ -615,7 +618,7 @@ void PrismCamOutputPin::StreamThreadProc() {
                         const HRESULT hrRecv = pMemInput->Receive(pSample);
                         if (hrRecv == S_FALSE || FAILED(hrRecv)) {
                             pSample->Release();
-                            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                            Sleep(10);
                             continue;
                         }
                     }
@@ -627,10 +630,22 @@ void PrismCamOutputPin::StreamThreadProc() {
             nextFrameTime += frameInterval;
             const auto now = std::chrono::steady_clock::now();
             if (nextFrameTime > now) {
-                std::this_thread::sleep_until(nextFrameTime);
+                const auto waitUs = std::chrono::duration_cast<std::chrono::microseconds>(nextFrameTime - now).count();
+                if (hTimer != nullptr && waitUs > 1000) {
+                    LARGE_INTEGER due{};
+                    due.QuadPart = -(waitUs * 10LL); // relative 100ns intervals
+                    SetWaitableTimer(hTimer, &due, 0, nullptr, nullptr, FALSE);
+                    WaitForSingleObject(hTimer, static_cast<DWORD>((waitUs / 1000) + 5));
+                } else if (waitUs > 1000) {
+                    Sleep(static_cast<DWORD>(waitUs / 1000));
+                }
             } else {
                 nextFrameTime = now;
             }
+        }
+
+        if (hTimer != nullptr) {
+            CloseHandle(hTimer);
         }
     }
 

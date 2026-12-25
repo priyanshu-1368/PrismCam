@@ -18,9 +18,9 @@ constexpr wchar_t kSharedMemSddl[] = L"D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)
 
 constexpr uint32_t kShmMagic = 0x5052534Du; // "PRSM"
 constexpr uint32_t kShmVersion = 2u;
-constexpr uint32_t kMaxFrameWidth = 1920u;
-constexpr uint32_t kMaxFrameHeight = 1080u;
-constexpr uint32_t kMaxFrameBytes = kMaxFrameWidth * kMaxFrameHeight * 4u; // BGRA32 max
+constexpr uint32_t kMaxFrameWidth = 3840u;
+constexpr uint32_t kMaxFrameHeight = 2160u;
+constexpr uint32_t kMaxFrameBytes = kMaxFrameWidth * kMaxFrameHeight * 4u; // 4K BGRA32 max
 constexpr uint64_t kStaleFrameTimeoutMs = 2500ULL;
 
 #pragma pack(push, 1)
@@ -63,6 +63,10 @@ constexpr VideoPreset kSupportedPresets[] = {
     {1920, 1080, 30, 32},  // Full HD 30 RGB32
     {1280, 720, 60, 32},   // HD 60 RGB32
     {1920, 1080, 60, 32},  // Full HD 60 RGB32
+    {2560, 1440, 30, 32},  // 1440p 30 RGB32 (USB)
+    {2560, 1440, 60, 32},  // 1440p 60 RGB32 (USB)
+    {3840, 2160, 30, 32},  // 4K 30 RGB32 (USB)
+    {3840, 2160, 60, 32},  // 4K 60 RGB32 (USB)
     {1280, 720, 30, 24},   // HD 30 RGB24 fallback
     {1920, 1080, 30, 24}   // Full HD 30 RGB24 fallback
 };

@@ -11,7 +11,8 @@ import kotlinx.coroutines.flow.callbackFlow
 
 data class BatteryState(
     val percent: Int = 100,
-    val isCharging: Boolean = false
+    val isCharging: Boolean = false,
+    val temperatureC: Float = 28.0f
 )
 
 object BatteryMonitor {
@@ -24,11 +25,13 @@ object BatteryMonitor {
             val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, 100)
             val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
             val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+            val tempTenths = intent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 280)
             val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
                 status == BatteryManager.BATTERY_STATUS_FULL
             return BatteryState(
                 percent = ((level * 100f) / scale).toInt().coerceIn(0, 100),
-                isCharging = charging
+                isCharging = charging,
+                temperatureC = tempTenths / 10f
             )
         }
 
@@ -46,7 +49,7 @@ object BatteryMonitor {
             try {
                 appContext.unregisterReceiver(receiver)
             } catch (_: Exception) {
-                // Receiver already unregistered
+                // Already unregistered
             }
         }
     }

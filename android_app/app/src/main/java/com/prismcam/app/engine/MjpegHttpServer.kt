@@ -31,15 +31,18 @@ import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
-data class JpegFrame(
+data class StreamPacket(
     val sequence: Long,
     val bytes: ByteArray,
+    val isKeyFrame: Boolean,
     val timestampMs: Long
 )
 
 data class ServerMetrics(
     val isRunning: Boolean = false,
     val connectedClients: Int = 0,
+    val h264Clients: Int = 0,
+    val mjpegClients: Int = 0,
     val lastClientIp: String? = null,
     val servedFps: Int = 0,
     val bitrateMbps: Float = 0f,
@@ -48,39 +51,68 @@ data class ServerMetrics(
 
 class MjpegHttpServer(
     private val port: Int = 4747,
-    private val onClientCountChanged: ((Int) -> Unit)? = null
+    private val onClientCountChanged: ((total: Int, h264: Int, mjpeg: Int) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var acceptJob: Job? = null
     private var metricsJob: Job? = null
     private var serverSocket: ServerSocket? = null
 
-    private val activeSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val mjpegSockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
+    private val h264Sockets: MutableSet<Socket> = ConcurrentHashMap.newKeySet()
 
-    private val frameFlow = MutableSharedFlow<JpegFrame>(
+    private val mjpegFlow = MutableSharedFlow<StreamPacket>(
         replay = 0,
         extraBufferCapacity = 1,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
-    private val latestFrame = AtomicReference<JpegFrame?>(null)
-    private val sequenceCounter = AtomicLong(0L)
+    private val h264Flow = MutableSharedFlow<StreamPacket>(
+        replay = 0,
+        extraBufferCapacity = 4,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
+
+    private val latestJpeg = AtomicReference<StreamPacket?>(null)
+    private val mjpegSeq = AtomicLong(0L)
+    private val h264Seq = AtomicLong(0L)
     private val bytesWindow = AtomicLong(0L)
     private val framesWindow = AtomicInteger(0)
     private val encodeLatencyMs = AtomicInteger(0)
     private val lastClientAddress = AtomicReference<String?>(null)
 
-    private val statusResolution = AtomicReference("1080p")
+    private val statusCodec = AtomicReference("H264")
+    private val statusWidth = AtomicInteger(1920)
+    private val statusHeight = AtomicInteger(1080)
     private val statusTargetFps = AtomicInteger(60)
+    private val statusMode = AtomicReference("wifi")
+    private val statusBattery = AtomicInteger(100)
+    private val statusMicActive = AtomicReference(false)
     private val statusStreaming = AtomicReference(false)
 
     private val _metrics = MutableStateFlow(ServerMetrics())
     val metrics: StateFlow<ServerMetrics> = _metrics.asStateFlow()
 
-    fun hasActiveClients(): Boolean = activeSockets.isNotEmpty()
+    fun hasActiveClients(): Boolean = mjpegSockets.isNotEmpty() || h264Sockets.isNotEmpty()
+    fun hasH264Clients(): Boolean = h264Sockets.isNotEmpty()
+    fun hasMjpegClients(): Boolean = mjpegSockets.isNotEmpty()
 
-    fun updateStatusMeta(resolutionLabel: String, targetFps: Int, isStreaming: Boolean) {
-        statusResolution.set(resolutionLabel)
+    fun updateStatusMeta(
+        codec: String,
+        width: Int,
+        height: Int,
+        targetFps: Int,
+        mode: String,
+        batteryPercent: Int,
+        micActive: Boolean,
+        isStreaming: Boolean
+    ) {
+        statusCodec.set(codec)
+        statusWidth.set(width)
+        statusHeight.set(height)
         statusTargetFps.set(targetFps)
+        statusMode.set(mode)
+        statusBattery.set(batteryPercent)
+        statusMicActive.set(micActive)
         statusStreaming.set(isStreaming)
     }
 
@@ -123,36 +155,51 @@ class MjpegHttpServer(
                 val elapsedSec = ((now - lastTick).coerceAtLeast(1L)) / 1000f
                 lastTick = now
 
-                val clients = activeSockets.size
+                val hCount = h264Sockets.size
+                val mCount = mjpegSockets.size
+                val total = hCount + mCount
                 val frameCount = framesWindow.getAndSet(0)
                 val byteCount = bytesWindow.getAndSet(0L)
-                val fps = if (clients > 0) (frameCount / elapsedSec).toInt() else 0
-                val mbps = if (clients > 0) (byteCount * 8f) / (elapsedSec * 1_000_000f) else 0f
+                val fps = if (total > 0) (frameCount / elapsedSec).toInt() else 0
+                val mbps = if (total > 0) (byteCount * 8f) / (elapsedSec * 1_000_000f) else 0f
 
                 _metrics.value = ServerMetrics(
                     isRunning = serverSocket?.isClosed == false,
-                    connectedClients = clients,
-                    lastClientIp = if (clients > 0) lastClientAddress.get() else null,
+                    connectedClients = total,
+                    h264Clients = hCount,
+                    mjpegClients = mCount,
+                    lastClientIp = if (total > 0) lastClientAddress.get() else null,
                     servedFps = fps,
-                    bitrateMbps = ((mbps * 10f).toInt() / 10f),
-                    latencyMs = if (clients > 0) encodeLatencyMs.get() else 0
+                    bitrateMbps = (mbps * 10f).toInt() / 10f,
+                    latencyMs = if (total > 0) encodeLatencyMs.get() else 0
                 )
             }
         }
     }
 
     fun publishFrame(jpegBytes: ByteArray, captureLatencyMs: Int) {
-        if (activeSockets.isEmpty()) {
-            return
-        }
-        val frame = JpegFrame(
-            sequence = sequenceCounter.incrementAndGet(),
+        if (mjpegSockets.isEmpty()) return
+        val pkt = StreamPacket(
+            sequence = mjpegSeq.incrementAndGet(),
             bytes = jpegBytes,
+            isKeyFrame = true,
             timestampMs = SystemClock.elapsedRealtime()
         )
-        latestFrame.set(frame)
+        latestJpeg.set(pkt)
         encodeLatencyMs.set(captureLatencyMs.coerceAtLeast(1))
-        frameFlow.tryEmit(frame)
+        mjpegFlow.tryEmit(pkt)
+    }
+
+    fun publishH264Chunk(bytes: ByteArray, isKeyFrame: Boolean, captureLatencyMs: Int) {
+        if (h264Sockets.isEmpty()) return
+        val pkt = StreamPacket(
+            sequence = h264Seq.incrementAndGet(),
+            bytes = bytes,
+            isKeyFrame = isKeyFrame,
+            timestampMs = SystemClock.elapsedRealtime()
+        )
+        encodeLatencyMs.set(captureLatencyMs.coerceAtLeast(1))
+        h264Flow.tryEmit(pkt)
     }
 
     private suspend fun handleClient(socket: Socket) {
@@ -160,7 +207,7 @@ class MjpegHttpServer(
         try {
             socket.tcpNoDelay = true
             socket.keepAlive = true
-            socket.sendBufferSize = 128 * 1024
+            socket.sendBufferSize = 192 * 1024
             socket.soTimeout = 5_000
 
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII))
@@ -175,15 +222,92 @@ class MjpegHttpServer(
             val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
 
             when (path) {
+                "/h264" -> streamH264(socket, output, remoteIp)
                 "/video", "/stream", "/mjpeg" -> streamMjpeg(socket, output, remoteIp)
                 "/snapshot", "/shot.jpg" -> serveSnapshot(output)
                 "/status" -> serveStatusJson(output)
                 else -> serveDashboardHtml(output)
             }
         } catch (_: Exception) {
-            // Client disconnected or network reset
+            // Client closed
         } finally {
             closeClientQuietly(socket)
+        }
+    }
+
+    private suspend fun streamH264(socket: Socket, output: BufferedOutputStream, remoteIp: String) {
+        socket.tcpNoDelay = true
+        socket.keepAlive = true
+        socket.soTimeout = 4_000
+
+        lastClientAddress.set(remoteIp)
+        h264Sockets.add(socket)
+        notifyClientCountChanged()
+
+        try {
+            val headers = buildString {
+                append("HTTP/1.1 200 OK\r\n")
+                append("Server: PrismCam/2.5\r\n")
+                append("Access-Control-Allow-Origin: *\r\n")
+                append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
+                append("Pragma: no-cache\r\n")
+                append("Connection: close\r\n")
+                append("Content-Type: video/h264\r\n\r\n")
+            }
+            output.write(headers.toByteArray(StandardCharsets.US_ASCII))
+            output.flush()
+
+            var lastSentSequence = -1L
+            var waitedForKeyFrame = false
+            var idleCycles = 0
+
+            while (currentCoroutineContext().isActive && !socket.isClosed && socket.isConnected && !socket.isOutputShutdown) {
+                val pkt = withTimeoutOrNull(1_200L) {
+                    h264Flow.first { it.sequence > lastSentSequence }
+                }
+                if (pkt == null) {
+                    idleCycles++
+                    try {
+                        output.flush()
+                    } catch (_: IOException) {
+                        break
+                    }
+                    if (idleCycles >= 6) break
+                    continue
+                }
+                idleCycles = 0
+                lastSentSequence = pkt.sequence
+
+                // Start on a clean IDR keyframe (with SPS/PPS prepended)
+                if (!waitedForKeyFrame) {
+                    if (!pkt.isKeyFrame) continue
+                    waitedForKeyFrame = true
+                }
+
+                try {
+                    output.write(pkt.bytes)
+                    output.flush()
+                } catch (_: SocketException) {
+                    break
+                } catch (_: IOException) {
+                    break
+                }
+
+                framesWindow.incrementAndGet()
+                bytesWindow.addAndGet(pkt.bytes.size.toLong())
+            }
+        } catch (_: IOException) {
+            // Broken pipe
+        } finally {
+            val removed = h264Sockets.remove(socket)
+            closeClientQuietly(socket)
+            if (!hasActiveClients()) {
+                framesWindow.set(0)
+                bytesWindow.set(0L)
+            }
+            if (removed) {
+                notifyClientCountChanged()
+            }
         }
     }
 
@@ -193,13 +317,13 @@ class MjpegHttpServer(
         socket.soTimeout = 4_000
 
         lastClientAddress.set(remoteIp)
-        activeSockets.add(socket)
+        mjpegSockets.add(socket)
         notifyClientCountChanged()
 
         try {
             val headers = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Server: PrismCam/1.0\r\n")
+                append("Server: PrismCam/2.5\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                 append("Pragma: no-cache\r\n")
@@ -216,21 +340,17 @@ class MjpegHttpServer(
 
             while (currentCoroutineContext().isActive && !socket.isClosed && socket.isConnected && !socket.isOutputShutdown) {
                 val frame = withTimeoutOrNull(1_200L) {
-                    frameFlow.first { it.sequence > lastSentSequence }
+                    mjpegFlow.first { it.sequence > lastSentSequence }
                 }
 
                 if (frame == null) {
                     idleCycles++
-                    // Probe dead sockets promptly even before camera frames start flowing
                     try {
                         output.flush()
                     } catch (_: IOException) {
                         break
                     }
-                    if (idleCycles >= 6) {
-                        // Camera didn't produce frames for ~7.2s — close stale connection cleanly
-                        break
-                    }
+                    if (idleCycles >= 6) break
                     continue
                 }
 
@@ -259,12 +379,14 @@ class MjpegHttpServer(
                 bytesWindow.addAndGet(frame.bytes.size.toLong())
             }
         } catch (_: IOException) {
-            // Broken pipe / reset
+            // Broken pipe
         } finally {
-            val removed = activeSockets.remove(socket)
+            val removed = mjpegSockets.remove(socket)
             closeClientQuietly(socket)
-            if (activeSockets.isEmpty()) {
-                latestFrame.set(null)
+            if (mjpegSockets.isEmpty()) {
+                latestJpeg.set(null)
+            }
+            if (!hasActiveClients()) {
                 framesWindow.set(0)
                 bytesWindow.set(0L)
             }
@@ -275,19 +397,21 @@ class MjpegHttpServer(
     }
 
     private fun pruneDeadSockets() {
-        var removedAny = false
-        val iterator = activeSockets.iterator()
-        while (iterator.hasNext()) {
-            val s = iterator.next()
-            if (s.isClosed || !s.isConnected || s.isOutputShutdown) {
-                iterator.remove()
-                closeClientQuietly(s)
-                removedAny = true
+        var changed = false
+        for (set in listOf(h264Sockets, mjpegSockets)) {
+            val it = set.iterator()
+            while (it.hasNext()) {
+                val s = it.next()
+                if (s.isClosed || !s.isConnected || s.isOutputShutdown) {
+                    it.remove()
+                    closeClientQuietly(s)
+                    changed = true
+                }
             }
         }
-        if (removedAny) {
-            if (activeSockets.isEmpty()) {
-                latestFrame.set(null)
+        if (changed) {
+            if (mjpegSockets.isEmpty()) latestJpeg.set(null)
+            if (!hasActiveClients()) {
                 framesWindow.set(0)
                 bytesWindow.set(0L)
             }
@@ -296,15 +420,16 @@ class MjpegHttpServer(
     }
 
     private fun notifyClientCountChanged() {
-        val count = activeSockets.size
+        val h = h264Sockets.size
+        val m = mjpegSockets.size
         emitImmediateState(isRunning = serverSocket?.isClosed == false)
-        onClientCountChanged?.invoke(count)
+        onClientCountChanged?.invoke(h + m, h, m)
     }
 
     private fun serveSnapshot(output: BufferedOutputStream) {
-        val frame = latestFrame.get()
+        val frame = latestJpeg.get()
         if (frame == null) {
-            val body = "Standby: no PC client streaming".toByteArray(StandardCharsets.UTF_8)
+            val body = "Standby: no MJPEG snapshot available".toByteArray(StandardCharsets.UTF_8)
             val response = buildString {
                 append("HTTP/1.1 503 Service Unavailable\r\n")
                 append("Content-Type: text/plain\r\n")
@@ -332,8 +457,16 @@ class MjpegHttpServer(
 
     private fun serveStatusJson(output: BufferedOutputStream) {
         val m = _metrics.value
+        val w = statusWidth.get()
+        val h = statusHeight.get()
+        val resLabel = when {
+            w >= 3840 -> "4K"
+            w >= 2560 -> "1440p"
+            w >= 1920 -> "1080p"
+            else -> "720p"
+        }
         val json = """
-            {"app":"PrismCam","active":${statusStreaming.get()},"resolution":"${statusResolution.get()}","targetFps":${statusTargetFps.get()},"fps":${m.servedFps},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${activeSockets.size},"codec":"MJPEG"}
+            {"app":"PrismCam","version":"2.5","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size}}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
         val header = buildString {
@@ -364,14 +497,18 @@ class MjpegHttpServer(
     }
 
     private fun emitImmediateState(isRunning: Boolean) {
-        val count = activeSockets.size
+        val h = h264Sockets.size
+        val m = mjpegSockets.size
+        val total = h + m
         _metrics.value = _metrics.value.copy(
             isRunning = isRunning,
-            connectedClients = count,
-            lastClientIp = if (count > 0) lastClientAddress.get() else null,
-            servedFps = if (count > 0) _metrics.value.servedFps else 0,
-            bitrateMbps = if (count > 0) _metrics.value.bitrateMbps else 0f,
-            latencyMs = if (count > 0) _metrics.value.latencyMs else 0
+            connectedClients = total,
+            h264Clients = h,
+            mjpegClients = m,
+            lastClientIp = if (total > 0) lastClientAddress.get() else null,
+            servedFps = if (total > 0) _metrics.value.servedFps else 0,
+            bitrateMbps = if (total > 0) _metrics.value.bitrateMbps else 0f,
+            latencyMs = if (total > 0) _metrics.value.latencyMs else 0
         )
     }
 
@@ -384,13 +521,15 @@ class MjpegHttpServer(
     }
 
     private fun clearAllClients() {
-        val iterator = activeSockets.iterator()
-        while (iterator.hasNext()) {
-            val s = iterator.next()
-            iterator.remove()
-            closeClientQuietly(s)
+        for (set in listOf(h264Sockets, mjpegSockets)) {
+            val it = set.iterator()
+            while (it.hasNext()) {
+                val s = it.next()
+                it.remove()
+                closeClientQuietly(s)
+            }
         }
-        latestFrame.set(null)
+        latestJpeg.set(null)
     }
 
     private fun closeSocketQuietly() {
@@ -428,118 +567,21 @@ class MjpegHttpServer(
             <head>
               <meta charset="UTF-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-              <title>PrismCam • Live Studio Feed</title>
+              <title>PrismCam v2.5 • Live Feed</title>
               <style>
-                :root {
-                  --bg: #0B0D0C;
-                  --card: #161918;
-                  --border: #262B29;
-                  --lime: #A3E635;
-                  --red: #EF4444;
-                  --text: #F8FAFC;
-                  --muted: #94A3B8;
-                }
-                * { box-sizing: border-box; margin: 0; padding: 0; }
-                body {
-                  background: var(--bg);
-                  color: var(--text);
-                  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                  min-height: 100vh;
-                  display: flex;
-                  flex-direction: column;
-                  align-items: center;
-                  padding: 20px;
-                }
-                .header {
-                  width: 100%;
-                  max-width: 1040px;
-                  display: flex;
-                  justify-content: space-between;
-                  align-items: center;
-                  background: var(--card);
-                  border: 1px solid var(--border);
-                  border-radius: 999px;
-                  padding: 12px 20px;
-                  margin-bottom: 16px;
-                }
-                .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: 0.4px; }
-                .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); box-shadow: 0 0 12px var(--red); }
-                .meta { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
-                .meta strong { color: var(--lime); }
-                .stage {
-                  width: 100%;
-                  max-width: 1040px;
-                  background: #000;
-                  border: 1px solid var(--border);
-                  border-radius: 24px;
-                  overflow: hidden;
-                  aspect-ratio: 16 / 9;
-                  display: flex;
-                  align-items: center;
-                  justify-content: center;
-                }
-                .stage img { width: 100%; height: 100%; object-fit: contain; display: block; }
-                .bar {
-                  width: 100%;
-                  max-width: 1040px;
-                  display: flex;
-                  gap: 10px;
-                  justify-content: space-between;
-                  margin-top: 14px;
-                  flex-wrap: wrap;
-                }
-                .pill {
-                  background: var(--card);
-                  border: 1px solid var(--border);
-                  border-radius: 16px;
-                  padding: 10px 16px;
-                  font-size: 13px;
-                  color: var(--muted);
-                  font-variant-numeric: tabular-nums;
-                }
-                .pill span { color: var(--text); font-weight: 600; margin-left: 6px; }
-                a.btn {
-                  background: var(--lime);
-                  color: #0B0D0C;
-                  text-decoration: none;
-                  font-weight: 700;
-                  border-radius: 999px;
-                  padding: 10px 18px;
-                  font-size: 13px;
-                }
+                body { background:#0B0D0C; color:#F8FAFC; font-family:system-ui,sans-serif; margin:0; padding:20px; display:flex; flex-direction:column; align-items:center; }
+                .card { background:#151817; border:1px solid #262B29; border-radius:20px; padding:12px 18px; width:100%; max-width:960px; display:flex; justify-content:space-between; margin-bottom:14px; }
+                .stage { background:#000; border:1px solid #262B29; border-radius:20px; overflow:hidden; width:100%; max-width:960px; aspect-ratio:16/9; }
+                img { width:100%; height:100%; object-fit:contain; display:block; }
+                strong { color:#A3E635; }
               </style>
             </head>
             <body>
-              <div class="header">
-                <div class="brand"><span class="dot"></span> PrismCam Live</div>
-                <div class="meta">STATUS: <strong id="st">CONNECTING</strong></div>
-              </div>
-              <div class="stage">
-                <img id="feed" src="/video" alt="PrismCam Live Stream" />
-              </div>
-              <div class="bar">
-                <div class="pill">Resolution<span id="res">--</span></div>
-                <div class="pill">FPS<span id="fps">--</span></div>
-                <div class="pill">Bitrate<span id="br">--</span></div>
-                <div class="pill">Latency<span id="lat">--</span></div>
-                <a class="btn" href="/snapshot" target="_blank">Snapshot JPEG</a>
-              </div>
+              <div class="card"><span><b>PrismCam v2.5</b></span><span id="meta">Connecting...</span></div>
+              <div class="stage"><img src="/video" alt="PrismCam MJPEG Fallback" /></div>
               <script>
-                async function poll() {
-                  try {
-                    const r = await fetch('/status', { cache: 'no-store' });
-                    const d = await r.json();
-                    document.getElementById('st').textContent = d.active ? 'ACTIVE' : 'STANDBY';
-                    document.getElementById('res').textContent = d.resolution;
-                    document.getElementById('fps').textContent = d.fps + ' FPS';
-                    document.getElementById('br').textContent = d.bitrateMbps.toFixed(1) + ' Mbps';
-                    document.getElementById('lat').textContent = d.latencyMs + ' ms';
-                  } catch (e) {
-                    document.getElementById('st').textContent = 'OFFLINE';
-                  }
-                }
-                poll();
-                setInterval(poll, 1000);
+                async function p(){try{const d=await (await fetch('/status',{cache:'no-store'})).json();document.getElementById('meta').innerHTML='<strong>'+(d.active?'LIVE':'STANDBY')+'</strong> • '+d.codec+' • '+d.resolution+' '+d.fps+' FPS • Battery '+d.battery+'%';}catch(e){}}
+                p(); setInterval(p, 1000);
               </script>
             </body>
             </html>

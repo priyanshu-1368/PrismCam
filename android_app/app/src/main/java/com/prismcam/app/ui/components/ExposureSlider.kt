@@ -39,10 +39,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
-import com.prismcam.app.ui.theme.LimeAccent
-import com.prismcam.app.ui.theme.LimeAccentGlow
-import com.prismcam.app.ui.theme.ObsidianBg
-import com.prismcam.app.ui.theme.TextSecondary
+import com.prismcam.app.ui.theme.LocalPrismColors
 import com.prismcam.app.ui.theme.tabular
 import kotlin.math.abs
 import kotlin.math.roundToInt
@@ -55,6 +52,7 @@ fun ExposureSlider(
     onValueChange: (Float) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalPrismColors.current
     val safeMin = minEv.coerceAtMost(-0.5f)
     val safeMax = maxEv.coerceAtLeast(0.5f)
     val range = (safeMax - safeMin).coerceAtLeast(0.1f)
@@ -100,35 +98,35 @@ fun ExposureSlider(
             Icon(
                 imageVector = Icons.Rounded.DarkMode,
                 contentDescription = "Darker exposure",
-                tint = TextSecondary,
+                tint = palette.textSecondary,
                 modifier = Modifier.size(16.dp)
             )
 
             Box(
                 modifier = Modifier
                     .shadow(
-                        elevation = 10.dp,
+                        elevation = 8.dp,
                         shape = RoundedCornerShape(10.dp),
-                        ambientColor = LimeAccentGlow,
-                        spotColor = LimeAccentGlow
+                        ambientColor = palette.accent.copy(alpha = 0.35f),
+                        spotColor = palette.accent.copy(alpha = 0.35f)
                     )
                     .clip(RoundedCornerShape(10.dp))
-                    .background(LimeAccent)
-                    .border(1.dp, Color(0xFFCCF57F), RoundedCornerShape(10.dp))
+                    .background(palette.accent)
+                    .border(1.dp, palette.accent.copy(alpha = 0.8f), RoundedCornerShape(10.dp))
                     .padding(horizontal = 10.dp, vertical = 3.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
                     text = formattedEv,
                     style = MaterialTheme.typography.labelMedium.tabular(),
-                    color = ObsidianBg
+                    color = palette.accentText
                 )
             }
 
             Icon(
                 imageVector = Icons.Rounded.WbSunny,
                 contentDescription = "Brighter exposure",
-                tint = TextSecondary,
+                tint = palette.textSecondary,
                 modifier = Modifier.size(16.dp)
             )
         }
@@ -171,7 +169,7 @@ fun ExposureSlider(
                     }
                     val distance = abs(x - activeX)
                     val tickColor = when {
-                        distance < step * 0.9f -> LimeAccent
+                        distance < step * 0.9f -> palette.accent
                         isMajor -> Color(0x99F8FAFC)
                         else -> Color(0x5594A3B8)
                     }
@@ -186,7 +184,7 @@ fun ExposureSlider(
 
                 // Active needle indicator
                 drawLine(
-                    color = LimeAccent,
+                    color = palette.accent,
                     start = Offset(activeX, 0f),
                     end = Offset(activeX, size.height),
                     strokeWidth = 3.dp.toPx(),

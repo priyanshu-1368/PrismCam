@@ -5,14 +5,14 @@ plugins {
 
 android {
     namespace = "com.prismcam.app"
-    compileSdk = 34
+    compileSdk = 35
 
     defaultConfig {
         applicationId = "com.prismcam.app"
         minSdk = 26
-        targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        targetSdk = 35
+        versionCode = 3
+        versionName = "2.5"
 
         vectorDrawables {
             useSupportLibrary = true

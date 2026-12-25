@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -66,10 +67,8 @@ import com.prismcam.app.ui.components.FloatingNavDock
 import com.prismcam.app.ui.screens.HubScreen
 import com.prismcam.app.ui.screens.SettingsScreen
 import com.prismcam.app.ui.screens.ViewfinderScreen
-import com.prismcam.app.ui.theme.LimeAccent
-import com.prismcam.app.ui.theme.ObsidianBg
+import com.prismcam.app.ui.theme.LocalPrismColors
 import com.prismcam.app.ui.theme.PrismCamTheme
-import com.prismcam.app.ui.theme.TextSecondary
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
@@ -79,8 +78,7 @@ class MainActivity : ComponentActivity() {
 
     private val serviceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
-            val localBinder = service as? PrismCamService.LocalBinder
-            boundService = localBinder?.getService()
+            boundService = (service as? PrismCamService.LocalBinder)?.getService()
             isBound = true
         }
 
@@ -103,7 +101,19 @@ class MainActivity : ComponentActivity() {
         bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
 
         setContent {
-            PrismCamTheme {
+            val fallbackConfig = remember { MutableStateFlow(StreamConfig()) }
+            val configFlow = remember(boundService) { boundService?.config ?: fallbackConfig }
+            val config by configFlow.collectAsState()
+
+            LaunchedEffect(config.landscapeLock) {
+                requestedOrientation = if (config.landscapeLock) {
+                    ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                } else {
+                    ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                }
+            }
+
+            PrismCamTheme(themeId = config.theme) {
                 PrismCamRoot(
                     service = boundService,
                     onKeepScreenAwake = { awake ->
@@ -123,7 +133,6 @@ class MainActivity : ComponentActivity() {
             try {
                 unbindService(serviceConnection)
             } catch (_: Exception) {
-                // Ignored
             }
             isBound = false
         }
@@ -136,8 +145,8 @@ private fun PrismCamRoot(
     service: PrismCamService?,
     onKeepScreenAwake: (Boolean) -> Unit
 ) {
+    val palette = LocalPrismColors.current
     val context = androidx.compose.ui.platform.LocalContext.current
-    // Battery-first: always launch on Hub (camera sensor 100% OFF until PC connects)
     var selectedTab by remember { mutableStateOf(AppTab.HUB) }
     var activePreviewView by remember { mutableStateOf<PreviewView?>(null) }
     var previousStreamingState by remember { mutableStateOf(false) }
@@ -154,10 +163,7 @@ private fun PrismCamRoot(
 
     var hasCameraPermission by remember {
         mutableStateOf(
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
         )
     }
 
@@ -165,10 +171,7 @@ private fun PrismCamRoot(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
         hasCameraPermission = results[Manifest.permission.CAMERA] == true ||
-            ContextCompat.checkSelfPermission(
-                context,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
+            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     }
 
     LaunchedEffect(Unit) {
@@ -184,9 +187,6 @@ private fun PrismCamRoot(
     val config by configFlow.collectAsState()
     val telemetry by telemetryFlow.collectAsState()
 
-    // Smart Auto-Flow:
-    //  - PC connects (false -> true): auto-switch to fullscreen live camera viewfinder
-    //  - PC disconnects (true -> false): auto-return cleanly to battery-saving Hub screen
     LaunchedEffect(telemetry.isStreaming) {
         if (telemetry.isStreaming && !previousStreamingState) {
             selectedTab = AppTab.CAMERA
@@ -197,151 +197,86 @@ private fun PrismCamRoot(
         previousStreamingState = telemetry.isStreaming
     }
 
-    // Bind preview view as soon as service connects while on Camera tab
     LaunchedEffect(service, selectedTab, activePreviewView) {
         val svc = service ?: return@LaunchedEffect
         if (selectedTab == AppTab.CAMERA) {
-            activePreviewView?.let { pv ->
-                svc.attachPreviewView(pv, forceRefreshSurface = true)
-            }
+            activePreviewView?.let { svc.attachPreviewView(it, forceRefreshSurface = true) }
         }
     }
 
-    // Keep screen awake ONLY while actively streaming or testing camera / OLED saver
     LaunchedEffect(telemetry.isStreaming, telemetry.isTestCameraActive, config.oledSaverEnabled) {
-        onKeepScreenAwake(
-            telemetry.isStreaming || telemetry.isTestCameraActive || config.oledSaverEnabled
-        )
+        onKeepScreenAwake(telemetry.isStreaming || telemetry.isTestCameraActive || config.oledSaverEnabled)
     }
 
     DisposableEffect(Unit) {
         onDispose { onKeepScreenAwake(false) }
     }
 
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianBg)
-    ) {
+    Box(modifier = Modifier.fillMaxSize().background(palette.bg)) {
         if (!hasCameraPermission) {
-            PermissionRequiredCard(
-                onRequestPermissions = { permissionLauncher.launch(requiredPermissions) }
-            )
+            PermissionRequiredCard { permissionLauncher.launch(requiredPermissions) }
             return@Box
         }
 
-        Crossfade(
-            targetState = selectedTab,
-            label = "tabCrossfade",
-            modifier = Modifier.fillMaxSize()
-        ) { tab ->
+        Crossfade(targetState = selectedTab, label = "tabCrossfade", modifier = Modifier.fillMaxSize()) { tab ->
             when (tab) {
-                AppTab.HUB -> {
-                    HubScreen(
-                        config = config,
-                        telemetry = telemetry,
-                        onConnectionModeChanged = { mode ->
-                            service?.updateConfig { it.copy(connectionMode = mode) }
-                        },
-                        onToggleMicMute = {
-                            service?.updateConfig { it.copy(micMuted = !it.micMuted) }
-                        },
-                        onRefreshIp = { service?.refreshNetworkIp() },
-                        onTestCamera = {
-                            service?.startTestCamera()
-                            selectedTab = AppTab.CAMERA
-                        }
-                    )
-                }
+                AppTab.HUB -> HubScreen(
+                    config = config,
+                    telemetry = telemetry,
+                    onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
+                    onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
+                    onRefreshIp = { service?.refreshNetworkIp() },
+                    onTestCamera = {
+                        service?.startTestCamera()
+                        selectedTab = AppTab.CAMERA
+                    }
+                )
 
-                AppTab.CAMERA -> {
-                    ViewfinderScreen(
-                        config = config,
-                        telemetry = telemetry,
-                        onAttachPreview = { pv ->
-                            activePreviewView = pv
-                            service?.attachPreviewView(pv, forceRefreshSurface = true)
-                        },
-                        onDetachPreview = { pv ->
-                            if (activePreviewView === pv) {
-                                activePreviewView = null
-                            }
-                            service?.detachPreviewView(pv)
-                        },
-                        onLifecycleResume = { pv ->
-                            if (pv != null) {
-                                activePreviewView = pv
-                            }
-                            service?.onUiResume(pv ?: activePreviewView)
-                        },
-                        onLifecycleStop = { service?.onUiStop() },
-                        onBackToHub = {
-                            service?.updateConfig { it.copy(oledSaverEnabled = false) }
-                            if (!telemetry.isStreaming) {
-                                service?.stopTestCamera()
-                            }
-                            selectedTab = AppTab.HUB
-                        },
-                        onToggleTorch = {
-                            service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) }
-                        },
-                        onFlipCamera = {
-                            service?.updateConfig {
-                                it.copy(
-                                    useFrontCamera = !it.useFrontCamera,
-                                    torchEnabled = false,
-                                    focusLocked = false
-                                )
-                            }
-                        },
-                        onToggleGrid = {
-                            service?.updateConfig { it.copy(gridEnabled = !it.gridEnabled) }
-                        },
-                        onToggleMirror = {
-                            service?.updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) }
-                        },
-                        onToggleOledSaver = {
-                            service?.updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) }
-                        },
-                        onExposureChange = { ev ->
-                            service?.updateConfig { it.copy(exposureEv = ev) }
-                        }
-                    )
-                }
+                AppTab.CAMERA -> ViewfinderScreen(
+                    config = config,
+                    telemetry = telemetry,
+                    onAttachPreview = { pv ->
+                        activePreviewView = pv
+                        service?.attachPreviewView(pv, forceRefreshSurface = true)
+                    },
+                    onDetachPreview = { pv ->
+                        if (activePreviewView === pv) activePreviewView = null
+                        service?.detachPreviewView(pv)
+                    },
+                    onLifecycleResume = { pv ->
+                        if (pv != null) activePreviewView = pv
+                        service?.onUiResume(pv ?: activePreviewView)
+                    },
+                    onLifecycleStop = { service?.onUiStop() },
+                    onBackToHub = {
+                        service?.updateConfig { it.copy(oledSaverEnabled = false) }
+                        if (!telemetry.isStreaming) service?.stopTestCamera()
+                        selectedTab = AppTab.HUB
+                    },
+                    onTapToFocus = { x, y, lock -> service?.tapToFocus(x, y, lock) },
+                    onZoomChange = { ratio -> service?.setZoomRatio(ratio) },
+                    onToggleTorch = { service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) } },
+                    onFlipCamera = {
+                        service?.updateConfig { it.copy(useFrontCamera = !it.useFrontCamera, torchEnabled = false, focusLocked = false) }
+                    },
+                    onToggleGrid = { service?.updateConfig { it.copy(gridEnabled = !it.gridEnabled) } },
+                    onToggleMirror = { service?.updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) } },
+                    onToggleOledSaver = { service?.updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) } },
+                    onExposureChange = { ev -> service?.updateConfig { it.copy(exposureEv = ev) } },
+                    onFocusModeChange = { mode -> service?.updateConfig { it.copy(focusMode = mode) } },
+                    onManualFocusChange = { dist -> service?.updateConfig { it.copy(manualFocusNormalized = dist) } }
+                )
 
-                AppTab.SETTINGS -> {
-                    SettingsScreen(
-                        config = config,
-                        onJpegQualityChanged = { q ->
-                            service?.updateConfig { it.copy(jpegQuality = q) }
-                        },
-                        onResolutionSelected = { res ->
-                            service?.updateConfig {
-                                it.copy(resolution = res, jpegQuality = res.defaultQuality)
-                            }
-                        },
-                        onAutoHideDockChanged = { hide ->
-                            service?.updateConfig { it.copy(autoHideDockOnStream = hide) }
-                        },
-                        onMirrorChanged = { m ->
-                            service?.updateConfig { it.copy(mirrorEnabled = m) }
-                        },
-                        onGridChanged = { g ->
-                            service?.updateConfig { it.copy(gridEnabled = g) }
-                        },
-                        onOledSaverChanged = { o ->
-                            service?.updateConfig { it.copy(oledSaverEnabled = o) }
-                        }
-                    )
-                }
+                AppTab.SETTINGS -> SettingsScreen(
+                    config = config,
+                    telemetry = telemetry,
+                    onUpdateConfig = { transform -> service?.updateConfig(transform) }
+                )
             }
         }
 
-        // Hide bottom navigation dock completely in fullscreen Camera mode (zero duplicate nav)
-        val shouldShowDock = selectedTab != AppTab.CAMERA
-
         AnimatedVisibility(
-            visible = shouldShowDock,
+            visible = selectedTab != AppTab.CAMERA,
             enter = fadeIn() + slideInVertically { it },
             exit = fadeOut() + slideOutVertically { it },
             modifier = Modifier
@@ -352,9 +287,7 @@ private fun PrismCamRoot(
             FloatingNavDock(
                 selectedTab = selectedTab,
                 onTabSelected = { target ->
-                    if (selectedTab == AppTab.CAMERA && !telemetry.isStreaming) {
-                        service?.stopTestCamera()
-                    }
+                    if (selectedTab == AppTab.CAMERA && !telemetry.isStreaming) service?.stopTestCamera()
                     selectedTab = target
                 }
             )
@@ -363,47 +296,29 @@ private fun PrismCamRoot(
 }
 
 @Composable
-private fun PermissionRequiredCard(
-    onRequestPermissions: () -> Unit
-) {
+private fun PermissionRequiredCard(onRequestPermissions: () -> Unit) {
+    val palette = LocalPrismColors.current
     Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianBg)
-            .padding(24.dp),
+        modifier = Modifier.fillMaxSize().background(palette.bg).padding(24.dp),
         contentAlignment = Alignment.Center
     ) {
-        BentoCard(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(24.dp)
-        ) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Box(
-                    modifier = Modifier
-                        .size(64.dp)
-                        .clip(RoundedCornerShape(20.dp))
-                        .background(LimeAccent),
+                    modifier = Modifier.size(64.dp).clip(RoundedCornerShape(20.dp)).background(palette.accent),
                     contentAlignment = Alignment.Center
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Videocam,
-                        contentDescription = null,
-                        tint = ObsidianBg,
-                        modifier = Modifier.size(34.dp)
-                    )
+                    Icon(Icons.Rounded.Videocam, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(34.dp))
                 }
+                Text("PrismCam Permissions", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
                 Text(
-                    text = "PrismCam Permissions",
-                    style = MaterialTheme.typography.headlineSmall
-                )
-                Text(
-                    text = "Camera and Microphone access are required when your PC connects to PrismCam.",
+                    "Camera and Microphone access are required when your PC connects to PrismCam.",
                     style = MaterialTheme.typography.bodyMedium,
-                    color = TextSecondary,
+                    color = palette.textSecondary,
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(6.dp))
@@ -412,14 +327,14 @@ private fun PermissionRequiredCard(
                         .fillMaxWidth()
                         .height(48.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(LimeAccent)
+                        .background(palette.accent)
                         .clickable(onClick = onRequestPermissions),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = "Grant Access",
+                        "Grant Access",
                         style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = ObsidianBg
+                        color = palette.accentText
                     )
                 }
             }

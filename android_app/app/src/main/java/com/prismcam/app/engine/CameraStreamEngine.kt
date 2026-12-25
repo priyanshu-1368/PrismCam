@@ -1,6 +1,7 @@
 package com.prismcam.app.engine
 
 import android.content.Context
+import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CaptureRequest
 import android.os.Handler
@@ -9,8 +10,10 @@ import android.os.SystemClock
 import android.util.Log
 import android.util.Range
 import android.view.Surface
+import androidx.camera.camera2.interop.Camera2CameraControl
 import androidx.camera.camera2.interop.Camera2CameraInfo
 import androidx.camera.camera2.interop.Camera2Interop
+import androidx.camera.camera2.interop.CaptureRequestOptions
 import androidx.camera.core.Camera
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
@@ -26,31 +29,43 @@ import androidx.camera.view.PreviewView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import com.prismcam.app.model.ExposureRangeInfo
+import com.prismcam.app.model.FocusMode
 import com.prismcam.app.model.StreamConfig
+import com.prismcam.app.model.StreamResolution
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.roundToInt
 
-/**
- * Single source of truth for CameraX lifecycle, binding, preview surface attachment,
- * and frame analysis. All ProcessCameraProvider operations run strictly on the main thread.
- */
+data class CameraHardwareCapabilities(
+    val hasTorch: Boolean,
+    val exposureRange: ExposureRangeInfo,
+    val minFocusDistance: Float,
+    val minZoomRatio: Float,
+    val maxZoomRatio: Float,
+    val supportedResolutions: Set<StreamResolution>
+)
+
 class CameraStreamEngine(
     private val context: Context,
-    private val hasActiveConsumers: () -> Boolean,
-    private val onEncodedFrame: (jpegBytes: ByteArray, latencyMs: Int) -> Unit,
-    private val onCameraCapabilitiesChanged: (hasTorch: Boolean, exposureRange: ExposureRangeInfo) -> Unit
+    private val hasH264Consumers: () -> Boolean,
+    private val hasMjpegConsumers: () -> Boolean,
+    private val onEncodedMjpeg: (jpegBytes: ByteArray, latencyMs: Int) -> Unit,
+    private val onEncodedH264: (bytes: ByteArray, isKeyFrame: Boolean, latencyMs: Int) -> Unit,
+    private val onCapabilitiesChanged: (CameraHardwareCapabilities) -> Unit
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val analysisExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
-        Thread(runnable, "PrismCam-FrameAnalyzer").apply {
+        Thread(runnable, "PrismCam-FramePipeline").apply {
             priority = Thread.NORM_PRIORITY
             isDaemon = true
         }
     }
-    private val converter = YuvToJpegConverter()
+    private val jpegConverter = YuvToJpegConverter()
+    private val h264Encoder = H264HardwareEncoder { bytes, isKey, latencyMs ->
+        onEncodedH264(bytes, isKey, latencyMs)
+    }
     private val isReleased = AtomicBoolean(false)
 
     private var cameraProvider: ProcessCameraProvider? = null
@@ -60,6 +75,7 @@ class CameraStreamEngine(
     private var currentPreviewView: PreviewView? = null
     private var boundLifecycleOwner: LifecycleOwner? = null
     private var activeLensIsFront: Boolean? = null
+    private var minFocusDistance: Float = 0f
     private var isCameraError = false
 
     @Volatile
@@ -74,6 +90,9 @@ class CameraStreamEngine(
     @Volatile
     private var lastFrameEmitNs: Long = 0L
 
+    @Volatile
+    private var smartQualityFactor: Float = 1.0f
+
     private fun runOnMain(block: () -> Unit) {
         if (isReleased.get()) return
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -87,10 +106,6 @@ class CameraStreamEngine(
         }
     }
 
-    /**
-     * Attaches a PreviewView and refreshes its SurfaceProvider so TextureView-backed previews
-     * never stay black after returning from background or switching tabs.
-     */
     fun attachPreviewView(previewView: PreviewView?, forceRefreshSurface: Boolean = false) {
         runOnMain {
             val changed = currentPreviewView !== previewView
@@ -105,10 +120,6 @@ class CameraStreamEngine(
         }
     }
 
-    /**
-     * Detaches only if the supplied PreviewView is still the active one, preventing Crossfade
-     * tab transitions from wiping out the incoming screen's SurfaceProvider.
-     */
     fun detachPreviewView(previewView: PreviewView) {
         runOnMain {
             if (currentPreviewView === previewView) {
@@ -122,6 +133,9 @@ class CameraStreamEngine(
         isStreamingFrames = enabled
         if (enabled) {
             lastFrameEmitNs = 0L
+            smartQualityFactor = 1.0f
+        } else {
+            analysisExecutor.execute { h264Encoder.stop() }
         }
     }
 
@@ -194,11 +208,11 @@ class CameraStreamEngine(
             val provider = cameraProvider
             val owner = boundLifecycleOwner
             if (needsRebind && provider != null && owner != null) {
+                analysisExecutor.execute { h264Encoder.stop() }
                 rebindInternal(provider, owner, newConfig)
                 return@runOnMain
             }
 
-            // Apply fast dynamic hardware controls without tearing down the pipeline
             val camera = activeCamera ?: return@runOnMain
             if (old.torchEnabled != newConfig.torchEnabled && camera.cameraInfo.hasFlashUnit()) {
                 camera.cameraControl.enableTorch(newConfig.torchEnabled)
@@ -206,35 +220,86 @@ class CameraStreamEngine(
             if (old.exposureEv != newConfig.exposureEv) {
                 applyExposureEv(camera, newConfig.exposureEv)
             }
-            if (old.focusLocked != newConfig.focusLocked) {
-                if (newConfig.focusLocked) {
-                    lockCenterFocus(camera)
-                } else {
-                    camera.cameraControl.cancelFocusAndMetering()
-                }
+            if (old.zoomRatio != newConfig.zoomRatio) {
+                setZoomRatio(newConfig.zoomRatio)
+            }
+            if (old.focusMode != newConfig.focusMode ||
+                old.manualFocusNormalized != newConfig.manualFocusNormalized ||
+                old.focusLocked != newConfig.focusLocked
+            ) {
+                applyFocusMode(camera, newConfig)
             }
         }
     }
 
-    fun tapToFocus(normX: Float, normY: Float) {
+    fun setZoomRatio(ratio: Float) {
         runOnMain {
             val camera = activeCamera ?: return@runOnMain
+            val zState = camera.cameraInfo.zoomState.value
+            val minZ = zState?.minZoomRatio ?: 1.0f
+            val maxZ = zState?.maxZoomRatio ?: 4.0f
+            camera.cameraControl.setZoomRatio(ratio.coerceIn(minZ, maxZ))
+        }
+    }
+
+    fun tapToFocus(normX: Float, normY: Float, lockAeAf: Boolean = false) {
+        runOnMain {
+            val camera = activeCamera ?: return@runOnMain
+            if (currentConfig.focusMode == FocusMode.MANUAL) return@runOnMain
             try {
+                // Ensure AF returns to auto before metering
+                Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions()
                 val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
                 val point = factory.createPoint(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f))
-                val actionBuilder = FocusMeteringAction.Builder(
-                    point,
-                    FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
-                )
-                if (currentConfig.focusLocked) {
-                    actionBuilder.disableAutoCancel()
+                val flags = FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                val builder = FocusMeteringAction.Builder(point, flags)
+                if (lockAeAf || currentConfig.focusLocked) {
+                    builder.disableAutoCancel()
                 } else {
-                    actionBuilder.setAutoCancelDuration(3, TimeUnit.SECONDS)
+                    builder.setAutoCancelDuration(3, TimeUnit.SECONDS)
                 }
-                camera.cameraControl.startFocusAndMetering(actionBuilder.build())
+                camera.cameraControl.startFocusAndMetering(builder.build())
             } catch (e: Exception) {
-                Log.w(TAG, "Tap to focus ignored", e)
+                Log.w(TAG, "Tap to focus warning", e)
             }
+        }
+    }
+
+    private fun applyFocusMode(camera: Camera, config: StreamConfig) {
+        try {
+            val c2Control = Camera2CameraControl.from(camera.cameraControl)
+            when (config.focusMode) {
+                FocusMode.MANUAL -> {
+                    if (minFocusDistance > 0f) {
+                        val distance = (config.manualFocusNormalized.coerceIn(0f, 1f) * minFocusDistance)
+                        val opts = CaptureRequestOptions.Builder()
+                            .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+                            .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
+                            .build()
+                        c2Control.setCaptureRequestOptions(opts)
+                    }
+                }
+                FocusMode.AUTO -> {
+                    c2Control.clearCaptureRequestOptions()
+                    camera.cameraControl.cancelFocusAndMetering()
+                }
+                FocusMode.TAP_LOCK -> {
+                    c2Control.clearCaptureRequestOptions()
+                    if (config.focusLocked) {
+                        val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
+                        val center = factory.createPoint(0.5f, 0.5f)
+                        val action = FocusMeteringAction.Builder(
+                            center,
+                            FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
+                        ).disableAutoCancel().build()
+                        camera.cameraControl.startFocusAndMetering(action)
+                    } else {
+                        camera.cameraControl.cancelFocusAndMetering()
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "applyFocusMode warning", e)
         }
     }
 
@@ -242,12 +307,10 @@ class CameraStreamEngine(
         try {
             imageAnalysisUseCase?.clearAnalyzer()
         } catch (_: Exception) {
-            // Ignored
         }
         try {
             previewUseCase?.setSurfaceProvider(null)
         } catch (_: Exception) {
-            // Ignored
         }
         try {
             provider.unbindAll()
@@ -261,17 +324,8 @@ class CameraStreamEngine(
     }
 
     private fun resolveSelector(provider: ProcessCameraProvider, wantFront: Boolean): Pair<CameraSelector, Boolean> {
-        val preferred = if (wantFront) {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        } else {
-            CameraSelector.DEFAULT_BACK_CAMERA
-        }
-        val fallback = if (wantFront) {
-            CameraSelector.DEFAULT_BACK_CAMERA
-        } else {
-            CameraSelector.DEFAULT_FRONT_CAMERA
-        }
-
+        val preferred = if (wantFront) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+        val fallback = if (wantFront) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
         return try {
             if (provider.hasCamera(preferred)) {
                 preferred to wantFront
@@ -290,34 +344,19 @@ class CameraStreamEngine(
         lifecycleOwner: LifecycleOwner,
         config: StreamConfig
     ) {
-        // Always unbind cleanly on the main thread before rebinding
         teardownUseCases(provider)
         isCameraError = false
         lastFrameEmitNs = 0L
 
         val (selector, actualIsFront) = resolveSelector(provider, config.useFrontCamera)
-
-        val bound = bindAttempt(
-            provider = provider,
-            lifecycleOwner = lifecycleOwner,
-            selector = selector,
-            config = config,
-            useCamera2Overrides = true,
-            fallbackLowerFirst = false
-        ) || bindAttempt(
-            provider = provider,
-            lifecycleOwner = lifecycleOwner,
-            selector = selector,
-            config = config,
-            useCamera2Overrides = false,
-            fallbackLowerFirst = true
-        )
+        val bound = bindAttempt(provider, lifecycleOwner, selector, config, useCamera2Overrides = true, fallbackLowerFirst = false) ||
+            bindAttempt(provider, lifecycleOwner, selector, config, useCamera2Overrides = false, fallbackLowerFirst = true)
 
         if (bound) {
             activeLensIsFront = actualIsFront
         } else {
             isCameraError = true
-            Log.e(TAG, "CameraX failed to bind both primary and fallback configurations")
+            Log.e(TAG, "CameraX failed to bind primary and fallback configurations")
         }
     }
 
@@ -338,24 +377,11 @@ class CameraStreamEngine(
 
             val resolutionSelector = ResolutionSelector.Builder()
                 .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-                .setResolutionStrategy(
-                    ResolutionStrategy(
-                        config.resolution.toLandscapeSize(),
-                        fallbackRule
-                    )
-                )
+                .setResolutionStrategy(ResolutionStrategy(config.resolution.toLandscapeSize(), fallbackRule))
                 .build()
 
-            val targetFpsRange = if (useCamera2Overrides) {
-                chooseBestFpsRange(provider, selector, config.targetFps)
-            } else {
-                null
-            }
-            val supportedAwb = if (useCamera2Overrides) {
-                isAwbModeSupported(provider, selector, config.whiteBalance.awbMode)
-            } else {
-                false
-            }
+            val targetFpsRange = if (useCamera2Overrides) chooseBestFpsRange(provider, selector, config.targetFps) else null
+            val supportedAwb = if (useCamera2Overrides) isAwbModeSupported(provider, selector, config.whiteBalance.awbMode) else false
 
             val previewBuilder = Preview.Builder()
                 .setResolutionSelector(resolutionSelector)
@@ -368,46 +394,66 @@ class CameraStreamEngine(
                 .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
 
             if (useCamera2Overrides) {
-                applyCamera2Interop(
-                    builder = previewBuilder,
-                    config = config,
-                    fpsRange = targetFpsRange,
-                    applyAwb = supportedAwb
-                )
-                applyCamera2Interop(
-                    builder = analysisBuilder,
-                    config = config,
-                    fpsRange = targetFpsRange,
-                    applyAwb = supportedAwb
-                )
+                applyCamera2Interop(previewBuilder, config, targetFpsRange, supportedAwb)
+                applyCamera2Interop(analysisBuilder, config, targetFpsRange, supportedAwb)
             }
 
             val preview = previewBuilder.build()
-            val bindAnalysis = includeAnalysisUseCase
-            val analysis = if (bindAnalysis) {
+            val analysis = if (includeAnalysisUseCase) {
                 analysisBuilder.build().also { useCase ->
                     useCase.setAnalyzer(analysisExecutor) { imageProxy ->
                         try {
                             val cfg = currentConfig
-                            if (isStreamingFrames && hasActiveConsumers()) {
+                            val wantH264 = hasH264Consumers()
+                            val wantMjpeg = hasMjpegConsumers()
+                            if (isStreamingFrames && (wantH264 || wantMjpeg)) {
                                 val minIntervalNs = 1_000_000_000L / cfg.targetFps.coerceIn(15, 60)
                                 val nowNs = SystemClock.elapsedRealtimeNanos()
                                 if (nowNs - lastFrameEmitNs >= minIntervalNs) {
                                     lastFrameEmitNs = nowNs
                                     val t0 = SystemClock.elapsedRealtime()
-                                    val jpeg = converter.convert(
-                                        image = imageProxy,
-                                        quality = cfg.jpegQuality,
-                                        mirrorHorizontal = cfg.mirrorEnabled
-                                    )
-                                    val encodeMs = (SystemClock.elapsedRealtime() - t0).toInt()
-                                    if (jpeg != null && jpeg.isNotEmpty()) {
-                                        onEncodedFrame(jpeg, encodeMs)
+                                    val budgetMs = (1000f / cfg.targetFps.coerceIn(15, 60))
+
+                                    if (wantH264) {
+                                        val targetBitrate = (
+                                            cfg.resolution.h264BitrateBps *
+                                                cfg.qualityPreset.bitrateScale *
+                                                (if (cfg.smartQuality) smartQualityFactor else 1.0f)
+                                            ).toInt()
+                                        h264Encoder.encodeFrame(imageProxy, cfg.targetFps, targetBitrate)
+                                    }
+
+                                    if (wantMjpeg) {
+                                        val baseQ = if (cfg.smartQuality) {
+                                            (cfg.qualityPreset.jpegQuality * smartQualityFactor).toInt().coerceIn(48, 88)
+                                        } else {
+                                            cfg.jpegQuality.coerceIn(50, 90)
+                                        }
+                                        val jpeg = jpegConverter.convert(
+                                            image = imageProxy,
+                                            quality = baseQ,
+                                            mirrorHorizontal = cfg.mirrorEnabled
+                                        )
+                                        val encodeMs = (SystemClock.elapsedRealtime() - t0).toInt()
+                                        if (jpeg != null && jpeg.isNotEmpty()) {
+                                            onEncodedMjpeg(jpeg, encodeMs)
+                                        }
+                                    }
+
+                                    if (cfg.smartQuality) {
+                                        val totalMs = (SystemClock.elapsedRealtime() - t0).toFloat()
+                                        smartQualityFactor = if (totalMs > budgetMs * 0.85f) {
+                                            (smartQualityFactor - 0.08f).coerceAtLeast(0.55f)
+                                        } else {
+                                            (smartQualityFactor + 0.03f).coerceAtMost(1.0f)
+                                        }
+                                    } else {
+                                        smartQualityFactor = 1.0f
                                     }
                                 }
                             }
                         } catch (e: Exception) {
-                            Log.w(TAG, "Frame processing error", e)
+                            Log.w(TAG, "Frame pipeline warning", e)
                         } finally {
                             imageProxy.close()
                         }
@@ -418,31 +464,19 @@ class CameraStreamEngine(
             }
 
             val camera = if (analysis != null) {
-                provider.bindToLifecycle(
-                    lifecycleOwner,
-                    selector,
-                    preview,
-                    analysis
-                )
+                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
             } else {
-                provider.bindToLifecycle(
-                    lifecycleOwner,
-                    selector,
-                    preview
-                )
+                provider.bindToLifecycle(lifecycleOwner, selector, preview)
             }
 
-            // Attach Preview SurfaceProvider right after bind so TextureView renders immediately
-            currentPreviewView?.let { pv ->
-                preview.setSurfaceProvider(pv.surfaceProvider)
-            }
+            currentPreviewView?.let { pv -> preview.setSurfaceProvider(pv.surfaceProvider) }
 
             activeCamera = camera
             previewUseCase = preview
             imageAnalysisUseCase = analysis
 
             observeCameraState(camera, lifecycleOwner)
-            reportCapabilitiesAndApplyControls(camera, config)
+            reportCapabilitiesAndApplyControls(provider, selector, camera, config)
             true
         } catch (e: Exception) {
             Log.w(TAG, "bindAttempt failed (overrides=$useCamera2Overrides)", e)
@@ -456,71 +490,86 @@ class CameraStreamEngine(
             val err = state.error
             if (err != null) {
                 isCameraError = true
-                Log.e(TAG, "Camera state error: ${err.code} (${err.cause?.message})")
+                Log.e(TAG, "Camera state error: ${err.code}")
             } else if (state.type == CameraState.Type.OPEN) {
                 isCameraError = false
             }
         }
     }
 
-    private fun reportCapabilitiesAndApplyControls(camera: Camera, config: StreamConfig) {
+    private fun reportCapabilitiesAndApplyControls(
+        provider: ProcessCameraProvider,
+        selector: CameraSelector,
+        camera: Camera,
+        config: StreamConfig
+    ) {
         val hasTorch = camera.cameraInfo.hasFlashUnit()
-        val exposureState = camera.cameraInfo.exposureState
-        val step = exposureState.exposureCompensationStep.toFloat().let { if (it <= 0f) 0.1f else it }
-        val range = exposureState.exposureCompensationRange
-        onCameraCapabilitiesChanged(
-            hasTorch,
-            ExposureRangeInfo(
-                minEv = range.lower * step,
-                maxEv = range.upper * step,
-                stepEv = step
+        val expState = camera.cameraInfo.exposureState
+        val step = expState.exposureCompensationStep.toFloat().let { if (it <= 0f) 0.1f else it }
+        val range = expState.exposureCompensationRange
+
+        val zState = camera.cameraInfo.zoomState.value
+        val minZ = zState?.minZoomRatio ?: 1.0f
+        val maxZ = zState?.maxZoomRatio ?: 4.0f
+
+        var minFocus = 0f
+        val supportedRes = mutableSetOf(StreamResolution.HD_720, StreamResolution.FHD_1080)
+        try {
+            val info = selector.filter(provider.availableCameraInfos).firstOrNull()
+            if (info != null) {
+                val c2Info = Camera2CameraInfo.from(info)
+                minFocus = c2Info.getCameraCharacteristic(
+                    CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE
+                ) ?: 0f
+                val streamMap = c2Info.getCameraCharacteristic(
+                    CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP
+                )
+                val sizes = streamMap?.getOutputSizes(ImageFormat.YUV_420_888) ?: emptyArray()
+                for (res in StreamResolution.entries) {
+                    if (sizes.any { it.width >= res.width && it.height >= res.height }) {
+                        supportedRes.add(res)
+                    }
+                }
+            }
+        } catch (_: Exception) {
+        }
+
+        minFocusDistance = minFocus
+        onCapabilitiesChanged(
+            CameraHardwareCapabilities(
+                hasTorch = hasTorch,
+                exposureRange = ExposureRangeInfo(range.lower * step, range.upper * step, step),
+                minFocusDistance = minFocus,
+                minZoomRatio = minZ,
+                maxZoomRatio = maxZ,
+                supportedResolutions = supportedRes
             )
         )
 
-        if (hasTorch) {
-            camera.cameraControl.enableTorch(config.torchEnabled)
-        }
+        if (hasTorch) camera.cameraControl.enableTorch(config.torchEnabled)
         applyExposureEv(camera, config.exposureEv)
-        if (config.focusLocked) {
-            lockCenterFocus(camera)
-        }
+        camera.cameraControl.setZoomRatio(config.zoomRatio.coerceIn(minZ, maxZ))
+        applyFocusMode(camera, config)
     }
 
-    private fun applyCamera2Interop(
-        builder: Any,
-        config: StreamConfig,
-        fpsRange: Range<Int>?,
-        applyAwb: Boolean
-    ) {
+    private fun applyCamera2Interop(builder: Any, config: StreamConfig, fpsRange: Range<Int>?, applyAwb: Boolean) {
         when (builder) {
             is Preview.Builder -> {
                 val ext = Camera2Interop.Extender(builder)
-                if (applyAwb) {
-                    ext.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, config.whiteBalance.awbMode)
-                }
+                if (applyAwb) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, config.whiteBalance.awbMode)
                 ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, config.exposureLocked)
-                if (fpsRange != null) {
-                    ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-                }
+                if (fpsRange != null) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
             }
             is ImageAnalysis.Builder -> {
                 val ext = Camera2Interop.Extender(builder)
-                if (applyAwb) {
-                    ext.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, config.whiteBalance.awbMode)
-                }
+                if (applyAwb) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, config.whiteBalance.awbMode)
                 ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, config.exposureLocked)
-                if (fpsRange != null) {
-                    ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-                }
+                if (fpsRange != null) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
             }
         }
     }
 
-    private fun isAwbModeSupported(
-        provider: ProcessCameraProvider,
-        selector: CameraSelector,
-        awbMode: Int
-    ): Boolean {
+    private fun isAwbModeSupported(provider: ProcessCameraProvider, selector: CameraSelector, awbMode: Int): Boolean {
         return try {
             val info = selector.filter(provider.availableCameraInfos).firstOrNull() ?: return false
             val modes = Camera2CameraInfo.from(info).getCameraCharacteristic(
@@ -532,22 +581,15 @@ class CameraStreamEngine(
         }
     }
 
-    private fun chooseBestFpsRange(
-        provider: ProcessCameraProvider,
-        selector: CameraSelector,
-        desiredFps: Int
-    ): Range<Int>? {
+    private fun chooseBestFpsRange(provider: ProcessCameraProvider, selector: CameraSelector, desiredFps: Int): Range<Int>? {
         return try {
             val info = selector.filter(provider.availableCameraInfos).firstOrNull() ?: return null
             val ranges = Camera2CameraInfo.from(info).getCameraCharacteristic(
                 CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
             ) ?: return null
-
             ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }
-                ?: ranges.filter { it.upper >= desiredFps }
-                    .maxByOrNull { it.lower }
-                ?: ranges.filter { it.upper >= 30 }
-                    .maxByOrNull { it.lower }
+                ?: ranges.filter { it.upper >= desiredFps }.maxByOrNull { it.lower }
+                ?: ranges.filter { it.upper >= 30 }.maxByOrNull { it.lower }
                 ?: ranges.maxByOrNull { it.upper }
         } catch (_: Exception) {
             null
@@ -559,28 +601,15 @@ class CameraStreamEngine(
         if (!state.isExposureCompensationSupported) return
         val step = state.exposureCompensationStep.toFloat()
         if (step <= 0f) return
-        val rawIndex = (targetEv / step).roundToInt()
-        val clamped = rawIndex.coerceIn(
+        val clamped = (targetEv / step).roundToInt().coerceIn(
             state.exposureCompensationRange.lower,
             state.exposureCompensationRange.upper
         )
         camera.cameraControl.setExposureCompensationIndex(clamped)
     }
 
-    private fun lockCenterFocus(camera: Camera) {
-        try {
-            val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
-            val center = factory.createPoint(0.5f, 0.5f)
-            val action = FocusMeteringAction.Builder(center, FocusMeteringAction.FLAG_AF)
-                .disableAutoCancel()
-                .build()
-            camera.cameraControl.startFocusAndMetering(action)
-        } catch (_: Exception) {
-            // Fixed-focus lenses (common on front cameras) may reject AF lock
-        }
-    }
-
     fun unbind() {
+        analysisExecutor.execute { h264Encoder.stop() }
         runOnMain {
             val provider = cameraProvider ?: return@runOnMain
             teardownUseCases(provider)
@@ -589,6 +618,7 @@ class CameraStreamEngine(
 
     fun release() {
         if (!isReleased.compareAndSet(false, true)) return
+        analysisExecutor.execute { h264Encoder.stop() }
         val provider = cameraProvider
         if (provider != null) {
             if (Looper.myLooper() == Looper.getMainLooper()) {

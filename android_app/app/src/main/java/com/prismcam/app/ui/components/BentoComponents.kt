@@ -31,26 +31,21 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.prismcam.app.ui.theme.BentoBorder
-import com.prismcam.app.ui.theme.BentoControlInactive
-import com.prismcam.app.ui.theme.BentoSurface
 import com.prismcam.app.ui.theme.GlassBorder
 import com.prismcam.app.ui.theme.GlassOverlay
-import com.prismcam.app.ui.theme.LimeAccent
-import com.prismcam.app.ui.theme.ObsidianBg
-import com.prismcam.app.ui.theme.TextPrimary
-import com.prismcam.app.ui.theme.TextSecondary
+import com.prismcam.app.ui.theme.LocalPrismColors
 
 @Composable
 fun BentoCard(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 24.dp,
-    containerColor: Color = BentoSurface,
-    borderColor: Color = BentoBorder,
+    containerColor: Color = LocalPrismColors.current.surface,
+    borderColor: Color = LocalPrismColors.current.border,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit
 ) {
@@ -96,28 +91,31 @@ fun SelectablePillButton(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
     height: Dp = 36.dp
 ) {
+    val palette = LocalPrismColors.current
     val bgColor by animateColorAsState(
-        targetValue = if (selected) LimeAccent else BentoControlInactive,
+        targetValue = if (selected && enabled) palette.accent else Color(0xFF232826),
         label = "pillBg"
     )
     val contentColor by animateColorAsState(
-        targetValue = if (selected) ObsidianBg else TextSecondary,
+        targetValue = if (selected && enabled) palette.accentText else palette.textSecondary,
         label = "pillFg"
     )
     val borderColor by animateColorAsState(
-        targetValue = if (selected) LimeAccent else BentoBorder,
+        targetValue = if (selected && enabled) palette.accent else palette.border,
         label = "pillBorder"
     )
 
     Box(
         modifier = modifier
             .height(height)
+            .alpha(if (enabled) 1f else 0.45f)
             .clip(RoundedCornerShape(12.dp))
             .background(bgColor)
             .border(1.dp, borderColor, RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(horizontal = 10.dp),
         contentAlignment = Alignment.Center
     ) {
@@ -137,8 +135,9 @@ fun LimeToggleSwitch(
     modifier: Modifier = Modifier,
     usePowerIcon: Boolean = false
 ) {
+    val palette = LocalPrismColors.current
     val trackColor by animateColorAsState(
-        targetValue = if (checked) LimeAccent else Color(0xFF2B312E),
+        targetValue = if (checked) palette.accent else Color(0xFF2B312E),
         label = "switchTrack"
     )
     val thumbOffset by animateDpAsState(
@@ -153,7 +152,7 @@ fun LimeToggleSwitch(
             .height(28.dp)
             .clip(CircleShape)
             .background(trackColor)
-            .border(1.dp, if (checked) LimeAccent else BentoBorder, CircleShape)
+            .border(1.dp, if (checked) palette.accent else palette.border, CircleShape)
             .clickable { onCheckedChange(!checked) },
         contentAlignment = Alignment.CenterStart
     ) {
@@ -162,13 +161,13 @@ fun LimeToggleSwitch(
                 .offset(x = thumbOffset)
                 .size(24.dp)
                 .clip(CircleShape)
-                .background(if (checked) ObsidianBg else Color(0xFF47504C)),
+                .background(if (checked) palette.accentText else Color(0xFF47504C)),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = if (usePowerIcon) Icons.Rounded.PowerSettingsNew else Icons.Rounded.Check,
                 contentDescription = null,
-                tint = if (checked) LimeAccent else Color.Transparent,
+                tint = if (checked) palette.accent else Color.Transparent,
                 modifier = Modifier.size(14.dp)
             )
         }
@@ -195,17 +194,18 @@ fun CodecBadge(
     label: String,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalPrismColors.current
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(8.dp))
-            .background(Color(0x26A3E635))
-            .border(1.dp, Color(0x66A3E635), RoundedCornerShape(8.dp))
+            .background(palette.accent.copy(alpha = 0.16f))
+            .border(1.dp, palette.accent.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
             .padding(horizontal = 8.dp, vertical = 3.dp)
     ) {
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall,
-            color = LimeAccent
+            color = palette.accent
         )
     }
 }

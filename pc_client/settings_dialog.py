@@ -46,6 +46,7 @@ from system_utils import (
     resolve_adb_path,
     run_adb_command,
 )
+from themes import THEME_NAMES
 
 
 class SourcePropertiesDialog(QDialog):
@@ -88,7 +89,10 @@ class SourcePropertiesDialog(QDialog):
         self.usb_hint = QLabel("Uses bundled adb.exe beside PrismCam-Client.exe and forwards tcp:4747 → 127.0.0.1.")
         self.usb_hint.setWordWrap(True)
         self.usb_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
+        self.usb_auto_cb = QCheckBox("USB Plug-and-Play Auto-Connect (auto-detect adb devices)")
+        self.usb_auto_cb.setChecked(bool(self._source.get("usb_auto_connect", True)))
         form.addRow("", self.usb_hint)
+        form.addRow("", self.usb_auto_cb)
         root.addLayout(form)
 
         t_group = QGroupBox("Orientation & Flip")
@@ -107,12 +111,14 @@ class SourcePropertiesDialog(QDialog):
         root.addWidget(t_group)
 
         btns = QHBoxLayout()
+        btns.setSpacing(10)
         btns.addStretch()
-        ok_btn = QPushButton("OK")
-        ok_btn.setObjectName("AccentButton")
-        ok_btn.clicked.connect(self.accept)
         cancel_btn = QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryButton")
         cancel_btn.clicked.connect(self.reject)
+        ok_btn = QPushButton("OK")
+        ok_btn.setObjectName("PrimaryDialogButton")
+        ok_btn.clicked.connect(self.accept)
         btns.addWidget(ok_btn)
         btns.addWidget(cancel_btn)
         root.addLayout(btns)
@@ -122,6 +128,7 @@ class SourcePropertiesDialog(QDialog):
         is_usb = self.mode_combo.currentData() == "usb"
         self.ip_edit.setEnabled(not is_usb)
         self.usb_hint.setVisible(is_usb)
+        self.usb_auto_cb.setVisible(is_usb)
 
     def get_updated_source(self) -> dict[str, Any]:
         mode = str(self.mode_combo.currentData())
@@ -129,6 +136,7 @@ class SourcePropertiesDialog(QDialog):
         self._source["mode"] = mode
         self._source["ip"] = "127.0.0.1" if mode == "usb" else self.ip_edit.text().strip()
         self._source["port"] = int(self.port_spin.value())
+        self._source["usb_auto_connect"] = self.usb_auto_cb.isChecked()
         self._source["flip_h"] = self.flip_h_cb.isChecked()
         self._source["flip_v"] = self.flip_v_cb.isChecked()
         self._source["rotation_steps"] = int(self.rot_combo.currentData())
@@ -396,19 +404,17 @@ class SettingsDialog(QDialog):
 
         root.addLayout(body, 1)
 
-        # Bottom-right cyan OK / Cancel / Apply bar matching screenshots
+        # Bottom-right high-contrast OK / Cancel / Apply bar (proper spacing, 88x34, 6px radius)
         footer = QHBoxLayout()
-        footer.setContentsMargins(12, 8, 16, 12)
+        footer.setContentsMargins(16, 10, 18, 14)
+        footer.setSpacing(10)
         footer.addStretch()
         self.ok_btn = QPushButton("OK")
-        self.ok_btn.setObjectName("AccentButton")
-        self.ok_btn.setFixedWidth(72)
+        self.ok_btn.setObjectName("PrimaryDialogButton")
         self.cancel_btn = QPushButton("Cancel")
-        self.cancel_btn.setObjectName("AccentButton")
-        self.cancel_btn.setFixedWidth(76)
+        self.cancel_btn.setObjectName("SecondaryButton")
         self.apply_btn = QPushButton("Apply")
-        self.apply_btn.setObjectName("AccentButton")
-        self.apply_btn.setFixedWidth(72)
+        self.apply_btn.setObjectName("SecondaryButton")
 
         self.ok_btn.clicked.connect(self._on_ok)
         self.cancel_btn.clicked.connect(self.reject)
@@ -437,9 +443,11 @@ class SettingsDialog(QDialog):
         self.lang_combo.setCurrentText(g.get("language", "English"))
 
         self.theme_combo = QComboBox()
-        self.theme_combo.addItems(["Rachni", "Prism Lime"])
-        cur_theme = g.get("theme", "Rachni")
-        self.theme_combo.setCurrentText(cur_theme if cur_theme in ("Rachni", "Prism Lime") else "Rachni")
+        self.theme_combo.addItems(THEME_NAMES)
+        cur_theme = g.get("theme", "Prism Lime")
+        if cur_theme == "Rachni":
+            cur_theme = "Rachni Cyan"
+        self.theme_combo.setCurrentText(cur_theme if cur_theme in THEME_NAMES else "Prism Lime")
 
         ss_row = QHBoxLayout()
         self.ss_edit = QLineEdit(g.get("screenshots_dir", ""))
@@ -518,23 +526,59 @@ class SettingsDialog(QDialog):
         v = self._cfg["video"]
         page = QWidget()
         layout = QVBoxLayout(page)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
-        form = QFormLayout()
+        grp = QGroupBox("Video & Stream Output")
+        form = QFormLayout(grp)
         form.setLabelAlignment(Qt.AlignRight)
         form.setSpacing(12)
+
         self.res_combo = QComboBox()
-        self.res_combo.addItems(["1920x1080", "1280x720", "640x480"])
-        self.res_combo.setCurrentText(v.get("base_resolution", "1280x720"))
+        self.res_combo.addItem("720p (1280x720)", "1280x720")
+        self.res_combo.addItem("1080p (1920x1080)", "1920x1080")
+        self.res_combo.addItem("1440p (2560x1440) — USB Only", "2560x1440")
+        self.res_combo.addItem("4K (3840x2160) — USB Only", "3840x2160")
+        cur_res = v.get("base_resolution", "1920x1080")
+        res_idx = self.res_combo.findData(cur_res)
+        self.res_combo.setCurrentIndex(res_idx if res_idx >= 0 else 1)
 
         self.fps_combo = QComboBox()
-        self.fps_combo.addItem("60", 60)
-        self.fps_combo.addItem("30", 30)
-        self.fps_combo.setCurrentIndex(0 if int(v.get("target_fps", 60)) == 60 else 1)
+        self.fps_combo.addItem("60 FPS", 60)
+        self.fps_combo.addItem("30 FPS", 30)
+        self.fps_combo.addItem("24 FPS", 24)
+        cur_fps = int(v.get("target_fps", 60))
+        fps_idx = self.fps_combo.findData(cur_fps)
+        self.fps_combo.setCurrentIndex(fps_idx if fps_idx >= 0 else 0)
+
+        self.codec_combo = QComboBox()
+        self.codec_combo.addItem("Auto (Recommended)", "Auto")
+        self.codec_combo.addItem("H.264 (Hardware Low-CPU)", "H264")
+        self.codec_combo.addItem("MJPEG (Universal Fallback)", "MJPEG")
+        cur_codec = str(v.get("codec", "Auto"))
+        codec_idx = self.codec_combo.findData(cur_codec)
+        self.codec_combo.setCurrentIndex(codec_idx if codec_idx >= 0 else 0)
+
+        self.smart_quality_cb = QCheckBox("Smart Quality (auto-adapt bitrate / JPEG quality for zero lag)")
+        self.smart_quality_cb.setChecked(bool(v.get("smart_quality", True)))
+
+        self.quality_preset_combo = QComboBox()
+        self.quality_preset_combo.addItems(["Low", "Balanced", "Ultra"])
+        self.quality_preset_combo.setCurrentText(v.get("quality_preset", "Balanced"))
+
+        self.headless_cb = QCheckBox("Low-CPU Headless Mode (hide preview automatically while streaming)")
+        self.headless_cb.setChecked(bool(v.get("low_cpu_headless", False)))
+
+        wifi_note = QLabel("Note: Wi-Fi (LAN) sources automatically cap output at 1080p @ 60 FPS.")
+        wifi_note.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
         form.addRow("Base Resolution", self.res_combo)
-        form.addRow("FPS", self.fps_combo)
-        layout.addLayout(form)
+        form.addRow("Target FPS", self.fps_combo)
+        form.addRow("Video Format", self.codec_combo)
+        form.addRow("", self.smart_quality_cb)
+        form.addRow("Quality Preset", self.quality_preset_combo)
+        form.addRow("", self.headless_cb)
+        form.addRow("", wifi_note)
+        layout.addWidget(grp)
         layout.addStretch()
         return page
 
@@ -709,8 +753,12 @@ class SettingsDialog(QDialog):
         )
         self._cfg["video"].update(
             {
-                "base_resolution": self.res_combo.currentText(),
+                "base_resolution": str(self.res_combo.currentData()),
                 "target_fps": int(self.fps_combo.currentData()),
+                "codec": str(self.codec_combo.currentData()),
+                "smart_quality": self.smart_quality_cb.isChecked(),
+                "quality_preset": self.quality_preset_combo.currentText(),
+                "low_cpu_headless": self.headless_cb.isChecked(),
             }
         )
         self._cfg["advanced"].update(

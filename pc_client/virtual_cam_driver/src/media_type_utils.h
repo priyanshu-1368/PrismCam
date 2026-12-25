@@ -125,7 +125,7 @@ inline bool ExtractVideoInfo(
     const int w = pvi->bmiHeader.biWidth;
     const bool topDown = pvi->bmiHeader.biHeight < 0;
     const int h = topDown ? -pvi->bmiHeader.biHeight : pvi->bmiHeader.biHeight;
-    if (w < 160 || w > 1920 || h < 120 || h > 1080) return false;
+    if (w < 160 || w > 3840 || h < 120 || h > 2160) return false;
 
     outWidth = w;
     outHeight = h;

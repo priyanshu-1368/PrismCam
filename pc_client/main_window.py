@@ -50,7 +50,9 @@ from system_utils import (
     apply_window_capture_exclusion,
     get_driver_status,
     launch_driver_installer,
+    resolve_adb_path,
     resolve_asset_path,
+    run_adb_command,
 )
 from widgets import (
     AudioMixerDock,
@@ -105,11 +107,17 @@ class PrismCamMainWindow(QMainWindow):
         self._test_pattern_timer.timeout.connect(self._tick_test_pattern)
 
         self._process = psutil.Process(os.getpid()) if psutil is not None else None
+        self._cpu_cores = (psutil.cpu_count(logical=True) or 1) if psutil is not None else 1
         if self._process is not None:
             try:
                 self._process.cpu_percent(None)
             except Exception:
                 pass
+
+        # Gentle USB Plug-and-Play auto-connect check (every 3.5s when idle on USB source)
+        self._usb_auto_timer = QTimer(self)
+        self._usb_auto_timer.timeout.connect(self._tick_usb_auto_connect)
+        self._usb_auto_timer.start(3500)
 
         self._build_menu_bar()
         self._build_central_ui()
@@ -261,6 +269,12 @@ class PrismCamMainWindow(QMainWindow):
         div2.setFrameShape(QFrame.VLine)
         div2.setStyleSheet("color: #3A3E43;")
 
+        self.preview_off_btn = QPushButton("Preview Off (Low CPU)")
+        self.preview_off_btn.setObjectName("FlatToolbarBtn")
+        self.preview_off_btn.setCheckable(True)
+        self.preview_off_btn.setChecked(not bool(self.cfg["general"].get("preview_enabled", True)))
+        self.preview_off_btn.toggled.connect(lambda off: self._set_preview_enabled(not off))
+
         self.start_stop_btn = QPushButton("Start")
         self.start_stop_btn.setObjectName("AccentButton")
         self.start_stop_btn.setFixedWidth(74)
@@ -277,6 +291,7 @@ class PrismCamMainWindow(QMainWindow):
         tb.addWidget(self.filters_btn)
         tb.addWidget(div2)
         tb.addStretch()
+        tb.addWidget(self.preview_off_btn)
         tb.addWidget(self.start_stop_btn)
         tb.addWidget(self.screenshot_btn)
 
@@ -539,13 +554,22 @@ class PrismCamMainWindow(QMainWindow):
         self._stop_worker(source_id)
 
         bind_ip = self.cfg.get("advanced", {}).get("bind_ip", "Default")
-        worker = MjpegStreamWorker(source_id=source_id, source_config=src, bind_ip=bind_ip, parent=self)
+        preferred_codec = str(self.cfg.get("video", {}).get("codec", "Auto"))
+        worker = MjpegStreamWorker(
+            source_id=source_id,
+            source_config=src,
+            preferred_codec=preferred_codec,
+            bind_ip=bind_ip,
+            parent=self,
+        )
         worker.frame_ready.connect(self._on_frame_ready)
         worker.status_changed.connect(self._on_worker_status_changed)
         worker.log_message.connect(self._on_worker_log)
         self._workers[source_id] = worker
         self._source_status[source_id] = "reconnecting"
         self.sources_panel.update_status(source_id, "reconnecting")
+        if self.cfg.get("video", {}).get("low_cpu_headless", False):
+            self.preview_off_btn.setChecked(True)
         worker.start()
         self._update_toolbar_state()
 
@@ -579,12 +603,34 @@ class PrismCamMainWindow(QMainWindow):
             self._stop_worker(sid)
 
     def _parse_base_resolution(self) -> tuple[int, int]:
-        raw = str(self.cfg.get("video", {}).get("base_resolution", "1280x720"))
+        raw = str(self.cfg.get("video", {}).get("base_resolution", "1920x1080"))
         try:
             w_s, h_s = raw.lower().split("x")
-            return int(w_s), int(h_s)
+            w, h = int(w_s), int(h_s)
         except Exception:
-            return 1280, 720
+            w, h = 1920, 1080
+
+        # Enforce strict Wi-Fi 1080p60 cap
+        src = self._find_source(self._selected_source_id())
+        if src is not None and str(src.get("mode", "wifi")).lower() == "wifi":
+            if w > 1920 or h > 1080:
+                w, h = 1920, 1080
+        return w, h
+
+    def _tick_usb_auto_connect(self) -> None:
+        if self._quitting or self._test_pattern_timer.isActive():
+            return
+        src = self._find_source(self._selected_source_id())
+        if src is None or src.get("mode") != "usb" or not src.get("usb_auto_connect", True):
+            return
+        if src["id"] in self._workers:
+            return
+        adb = resolve_adb_path()
+        if not adb:
+            return
+        rc, out, _err = run_adb_command(adb, ["devices"], timeout=2.0)
+        if rc == 0 and any("\tdevice" in line for line in out.splitlines()[1:]):
+            self._start_worker(src["id"])
 
     def _set_test_pattern_active(self, enabled: bool) -> None:
         if enabled:
@@ -701,10 +747,12 @@ class PrismCamMainWindow(QMainWindow):
         self.sb_driver_btn.setStyleSheet(
             f"font-size: 11px; padding: 1px 8px; color: {'#22C55E' if drv_ok else '#F59E0B'};"
         )
+        # Fixed normalized CPU % matching Windows Task Manager (prevents 257.8% bug)
         cpu = 0.0
         if self._process is not None:
             try:
-                cpu = self._process.cpu_percent(None)
+                raw_cpu = self._process.cpu_percent(None)
+                cpu = min(max(raw_cpu / max(self._cpu_cores, 1), 0.0), 100.0)
             except Exception:
                 cpu = 0.0
         self.sb_telemetry.setText(f"CPU: {cpu:.1f}%, {self._rendered_fps:.2f} fps")
@@ -769,7 +817,7 @@ class PrismCamMainWindow(QMainWindow):
         self._rebuild_hotkeys()
 
     def _apply_theme_and_preferences(self, initial: bool = False) -> None:
-        theme = str(self.cfg["general"].get("theme", "Rachni"))
+        theme = str(self.cfg["general"].get("theme", "Prism Lime"))
         QApplication.instance().setStyleSheet(build_stylesheet(theme))
 
         aot = bool(self.cfg["general"].get("always_on_top", False))
@@ -819,6 +867,9 @@ class PrismCamMainWindow(QMainWindow):
         self.cfg["general"]["preview_enabled"] = enabled
         save_config(self.cfg)
         self.preview_canvas.set_preview_enabled(enabled)
+        self.preview_off_btn.blockSignals(True)
+        self.preview_off_btn.setChecked(not enabled)
+        self.preview_off_btn.blockSignals(False)
 
     def _reset_ui(self) -> None:
         self.cfg["general"].update(
@@ -923,6 +974,7 @@ class PrismCamMainWindow(QMainWindow):
             event.ignore()
             return
         self._test_pattern_timer.stop()
+        self._usb_auto_timer.stop()
         self._stop_all_workers()
         self.shm_writer.close()
         if self._tray is not None:

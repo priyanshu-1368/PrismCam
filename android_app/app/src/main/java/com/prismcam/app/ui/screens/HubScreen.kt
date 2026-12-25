@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -69,20 +70,11 @@ import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.ui.components.BentoCard
 import com.prismcam.app.ui.components.CodecBadge
-import com.prismcam.app.ui.theme.BentoBorder
-import com.prismcam.app.ui.theme.BentoControlInactive
-import com.prismcam.app.ui.theme.LimeAccent
-import com.prismcam.app.ui.theme.ObsidianBg
-import com.prismcam.app.ui.theme.TextPrimary
-import com.prismcam.app.ui.theme.TextSecondary
+import com.prismcam.app.ui.theme.LocalPrismColors
 import com.prismcam.app.ui.theme.tabular
 import com.prismcam.app.util.QrCodeGenerator
 import kotlinx.coroutines.delay
 
-/**
- * Battery-first default home screen.
- * CameraX stays 100% UNBOUND while waiting for a PC connection (green camera indicator OFF).
- */
 @Composable
 fun HubScreen(
     config: StreamConfig,
@@ -93,9 +85,10 @@ fun HubScreen(
     onTestCamera: () -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalPrismColors.current
     val context = LocalContext.current
-    val streamUrl = remember(telemetry.localIp, config.port, config.connectionMode) {
-        telemetry.streamUrl(config.port, config.connectionMode)
+    val streamUrl = remember(telemetry.localIp, config.port, config.connectionMode, config.codec) {
+        telemetry.streamUrl(config.port, config.connectionMode, config.codec)
     }
     val qrBitmap = remember(streamUrl) {
         QrCodeGenerator.generate(streamUrl, sizePx = 420)
@@ -117,15 +110,13 @@ fun HubScreen(
         }
     }
 
-    val scrollState = rememberScrollState()
-
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(ObsidianBg)
+            .background(palette.bg)
             .statusBarsPadding()
             .navigationBarsPadding()
-            .verticalScroll(scrollState)
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(top = 14.dp, bottom = 104.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -136,36 +127,44 @@ fun HubScreen(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
-                Text(
-                    text = "PrismCam Hub",
-                    style = MaterialTheme.typography.headlineSmall
-                )
-                Text(
-                    text = "Wireless & USB Virtual Webcam",
-                    style = MaterialTheme.typography.bodySmall
-                )
+            Column(modifier = Modifier.weight(1f)) {
+                Text(text = "PrismCam Hub", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
+                Text(text = "v2.5 • Wireless & USB Virtual Webcam", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
             }
-
             Box(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(CircleShape)
-                    .background(BentoControlInactive)
-                    .border(1.dp, BentoBorder, CircleShape)
+                    .background(palette.surface)
+                    .border(1.dp, palette.border, CircleShape)
                     .clickable(onClick = onRefreshIp),
                 contentAlignment = Alignment.Center
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Refresh local IP",
-                    tint = TextPrimary,
-                    modifier = Modifier.size(20.dp)
-                )
+                Icon(Icons.Rounded.Refresh, contentDescription = "Refresh IP", tint = palette.textPrimary, modifier = Modifier.size(20.dp))
             }
         }
 
-        // Minimal Battery-First Standby Status Card (NO live camera bound!)
+        // Thermal / Low-Battery Warning Banner
+        if (config.thermalWarningEnabled && telemetry.isThermalWarning) {
+            BentoCard(
+                modifier = Modifier.fillMaxWidth(),
+                cornerRadius = 18.dp,
+                containerColor = Color(0xFF2B1C14),
+                borderColor = Color(0xFFF59E0B),
+                contentPadding = PaddingValues(14.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Icon(Icons.Rounded.Warning, contentDescription = null, tint = Color(0xFFF59E0B), modifier = Modifier.size(20.dp))
+                    Text(
+                        text = "Warning: ${String.format("%.1f", telemetry.temperatureC)}°C • Battery ${telemetry.batteryPercent}%. Use OLED Blackout while streaming.",
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = palette.textPrimary
+                    )
+                }
+            }
+        }
+
+        // Battery-First Standby Card (NO live camera bound!)
         StandbyStatusCard(
             config = config,
             telemetry = telemetry,
@@ -178,21 +177,15 @@ fun HubScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(18.dp))
-                .background(Color(0xFF161918))
-                .border(1.dp, BentoBorder, RoundedCornerShape(18.dp))
+                .background(palette.surface)
+                .border(1.dp, palette.border, RoundedCornerShape(18.dp))
                 .padding(5.dp),
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             ConnectionMode.entries.forEach { mode ->
                 val selected = config.connectionMode == mode
-                val bg by animateColorAsState(
-                    targetValue = if (selected) LimeAccent else Color.Transparent,
-                    label = "modeBg"
-                )
-                val fg by animateColorAsState(
-                    targetValue = if (selected) ObsidianBg else TextSecondary,
-                    label = "modeFg"
-                )
+                val bg by animateColorAsState(if (selected) palette.accent else Color.Transparent, label = "modeBg")
+                val fg by animateColorAsState(if (selected) palette.accentText else palette.textSecondary, label = "modeFg")
 
                 Row(
                     modifier = Modifier
@@ -205,11 +198,7 @@ fun HubScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Icon(
-                        imageVector = if (mode == ConnectionMode.WIFI_LAN) {
-                            Icons.Rounded.Wifi
-                        } else {
-                            Icons.Rounded.Usb
-                        },
+                        imageVector = if (mode == ConnectionMode.WIFI_LAN) Icons.Rounded.Wifi else Icons.Rounded.Usb,
                         contentDescription = null,
                         tint = fg,
                         modifier = Modifier.size(18.dp)
@@ -225,24 +214,18 @@ fun HubScreen(
         }
 
         // IP & Port Hero Card with real ZXing QR Code
-        BentoCard(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(18.dp)
-        ) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = if (config.connectionMode == ConnectionMode.WIFI_LAN) {
-                        "Stream Endpoint (LAN)"
-                    } else {
-                        "Stream Endpoint (USB ADB)"
-                    },
-                    style = MaterialTheme.typography.titleMedium
+                    text = if (config.connectionMode == ConnectionMode.WIFI_LAN) "Stream Endpoint (LAN)" else "Stream Endpoint (USB ADB)",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.textPrimary
                 )
-                CodecBadge(label = "PORT ${config.port}")
+                CodecBadge(label = "${config.codec.wireName} • ${config.port}")
             }
 
             Spacer(modifier = Modifier.height(14.dp))
@@ -252,42 +235,41 @@ fun HubScreen(
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                // QR Code Container
                 Box(
                     modifier = Modifier
-                        .size(124.dp)
+                        .size(120.dp)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(TextPrimary)
+                        .background(Color.White)
                         .padding(6.dp),
                     contentAlignment = Alignment.Center
                 ) {
                     if (qrBitmap != null) {
                         Image(
                             bitmap = qrBitmap.asImageBitmap(),
-                            contentDescription = "Scan to open PrismCam stream",
+                            contentDescription = "Scan PrismCam URL",
                             contentScale = ContentScale.Fit,
                             modifier = Modifier.fillMaxSize()
                         )
                     }
                 }
 
-                // URL & Copy Controls
-                Column(
-                    modifier = Modifier.weight(1f),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
-                        text = "Connect from PrismCam PC Client or browser. Camera auto-starts on connect.",
+                        text = if (config.connectionMode == ConnectionMode.WIFI_LAN) {
+                            "Wi-Fi capped at 1080p60 for low delay. Switch to USB for 1440p / 4K60."
+                        } else {
+                            "USB wired unlocks full 1440p & 4K60 hardware streaming."
+                        },
                         style = MaterialTheme.typography.bodySmall,
-                        color = TextSecondary
+                        color = palette.textSecondary
                     )
 
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(14.dp))
-                            .background(Color(0xFF0E1110))
-                            .border(1.dp, BentoBorder, RoundedCornerShape(14.dp))
+                            .background(palette.bg)
+                            .border(1.dp, palette.border, RoundedCornerShape(14.dp))
                             .clickable {
                                 copyToClipboard(context, "PrismCam URL", streamUrl)
                                 copied = true
@@ -300,7 +282,7 @@ fun HubScreen(
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.SemiBold
                             ),
-                            color = LimeAccent,
+                            color = palette.accent,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
@@ -311,8 +293,8 @@ fun HubScreen(
                             .fillMaxWidth()
                             .height(38.dp)
                             .clip(RoundedCornerShape(12.dp))
-                            .background(if (copied) LimeAccent else BentoControlInactive)
-                            .border(1.dp, if (copied) LimeAccent else BentoBorder, RoundedCornerShape(12.dp))
+                            .background(if (copied) palette.accent else Color(0xFF232826))
+                            .border(1.dp, if (copied) palette.accent else palette.border, RoundedCornerShape(12.dp))
                             .clickable {
                                 copyToClipboard(context, "PrismCam URL", streamUrl)
                                 copied = true
@@ -323,14 +305,14 @@ fun HubScreen(
                         Icon(
                             imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                             contentDescription = "Copy URL",
-                            tint = if (copied) ObsidianBg else TextPrimary,
+                            tint = if (copied) palette.accentText else palette.textPrimary,
                             modifier = Modifier.size(16.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
                             text = if (copied) "Copied URL" else "Copy URL",
                             style = MaterialTheme.typography.labelMedium,
-                            color = if (copied) ObsidianBg else TextPrimary
+                            color = if (copied) palette.accentText else palette.textPrimary
                         )
                     }
                 }
@@ -343,8 +325,8 @@ fun HubScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(Color(0xFF0E1110))
-                        .border(1.dp, BentoBorder, RoundedCornerShape(12.dp))
+                        .background(palette.bg)
+                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                         .clickable {
                             copyToClipboard(context, "ADB Forward", adbCmd)
                             copiedAdb = true
@@ -356,92 +338,97 @@ fun HubScreen(
                     Text(
                         text = adbCmd,
                         style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = TextPrimary,
-                        maxLines = 1
+                        color = palette.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
-                    Text(
-                        text = if (copiedAdb) "COPIED" else "COPY",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = LimeAccent
-                    )
+                    Text(text = if (copiedAdb) "COPIED" else "COPY", style = MaterialTheme.typography.labelSmall, color = palette.accent)
                 }
             }
         }
 
-        // Client Status Tile
-        BentoCard(
-            modifier = Modifier.fillMaxWidth(),
-            contentPadding = PaddingValues(18.dp)
-        ) {
+        // Fixed Client Status Tile — ZERO overlap between status text and FPS/Mbps readout
+        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
             val isConnected = telemetry.connectedClients > 0
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (isConnected) palette.accent.copy(alpha = 0.16f) else Color(0xFF232826))
+                        .border(
+                            1.dp,
+                            if (isConnected) palette.accent.copy(alpha = 0.45f) else palette.border,
+                            RoundedCornerShape(14.dp)
+                        ),
+                    contentAlignment = Alignment.Center
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(44.dp)
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(if (isConnected) Color(0x26A3E635) else BentoControlInactive)
-                            .border(
-                                1.dp,
-                                if (isConnected) Color(0x66A3E635) else BentoBorder,
-                                RoundedCornerShape(14.dp)
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Devices,
-                            contentDescription = null,
-                            tint = if (isConnected) LimeAccent else TextSecondary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-
-                    Column {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isConnected) LimeAccent else Color(0xFF64748B))
-                            )
-                            Text(
-                                text = if (isConnected) "PC Connected" else "Waiting for PC...",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                        }
-                        Spacer(modifier = Modifier.height(2.dp))
-                        Text(
-                            text = if (isConnected) {
-                                "Client: ${telemetry.lastClientIp ?: "Active"} • ${telemetry.connectedClients} stream(s)"
-                            } else {
-                                "HTTP listener active on port ${config.port} (camera idle)"
-                            },
-                            style = MaterialTheme.typography.bodySmall.tabular(),
-                            color = TextSecondary
-                        )
-                    }
+                    Icon(
+                        imageVector = Icons.Rounded.Devices,
+                        contentDescription = null,
+                        tint = if (isConnected) palette.accent else palette.textSecondary,
+                        modifier = Modifier.size(22.dp)
+                    )
                 }
 
-                Column(horizontalAlignment = Alignment.End) {
+                Spacer(modifier = Modifier.width(12.dp))
+
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(end = 12.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(if (isConnected) palette.accent else Color(0xFF64748B))
+                        )
+                        Text(
+                            text = if (isConnected) "PC Connected" else "Waiting for PC...",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = palette.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = if (isConnected) {
+                            "Client: ${telemetry.lastClientIp ?: "Active"} (${telemetry.connectedClients})"
+                        } else {
+                            "Port ${config.port} listening • idle"
+                        },
+                        style = MaterialTheme.typography.bodySmall.tabular(),
+                        color = palette.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+
+                Column(
+                    horizontalAlignment = Alignment.End,
+                    verticalArrangement = Arrangement.Center
+                ) {
                     Text(
                         text = if (isConnected) "${telemetry.activeFps} FPS" else "0 FPS",
                         style = MaterialTheme.typography.titleMedium.tabular(),
-                        color = if (isConnected) LimeAccent else TextSecondary
+                        color = if (isConnected) palette.accent else palette.textSecondary,
+                        maxLines = 1
                     )
                     Text(
                         text = "${String.format("%.1f", telemetry.bitrateMbps)} Mbps",
                         style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = TextSecondary
+                        color = palette.textSecondary,
+                        maxLines = 1
                     )
                 }
             }
@@ -456,6 +443,7 @@ private fun StandbyStatusCard(
     onToggleMicMute: () -> Unit,
     onTestCamera: () -> Unit
 ) {
+    val palette = LocalPrismColors.current
     val pulse = rememberInfiniteTransition(label = "standbyPulse")
     val dotAlpha by pulse.animateFloat(
         initialValue = 1f,
@@ -467,10 +455,7 @@ private fun StandbyStatusCard(
         label = "standbyDotAlpha"
     )
 
-    BentoCard(
-        modifier = Modifier.fillMaxWidth(),
-        contentPadding = PaddingValues(18.dp)
-    ) {
+    BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -478,50 +463,46 @@ private fun StandbyStatusCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.weight(1f).padding(end = 8.dp)
             ) {
                 Box(
                     modifier = Modifier
                         .size(9.dp)
                         .alpha(dotAlpha)
                         .clip(CircleShape)
-                        .background(if (telemetry.isServerRunning) LimeAccent else Color(0xFF64748B))
+                        .background(if (telemetry.isServerRunning) palette.accent else Color(0xFF64748B))
                 )
                 Text(
                     text = if (telemetry.isServerRunning) "Ready • Waiting for PC" else "Starting listener...",
-                    style = MaterialTheme.typography.titleMedium
+                    style = MaterialTheme.typography.titleMedium,
+                    color = palette.textPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
 
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Color(0x1FA3E635))
-                    .border(1.dp, Color(0x4DA3E635), RoundedCornerShape(10.dp))
+                    .background(palette.accent.copy(alpha = 0.14f))
+                    .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.BatterySaver,
-                    contentDescription = null,
-                    tint = LimeAccent,
-                    modifier = Modifier.size(13.dp)
-                )
-                Text(
-                    text = "SENSOR OFF",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = LimeAccent
-                )
+                Icon(Icons.Rounded.BatterySaver, contentDescription = null, tint = palette.accent, modifier = Modifier.size(13.dp))
+                Text(text = "SENSOR OFF", style = MaterialTheme.typography.labelSmall, color = palette.accent)
             }
         }
 
         Spacer(modifier = Modifier.height(10.dp))
-
         Text(
-            text = "${config.resolution.label} • ${config.targetFps} FPS • MJPEG  |  Battery ${telemetry.batteryPercent}%",
+            text = "${config.resolution.label} • ${config.targetFps} FPS • ${config.codec.wireName}  |  ${telemetry.batteryPercent}% • ${String.format("%.1f", telemetry.temperatureC)}°C",
             style = MaterialTheme.typography.bodySmall.tabular(),
-            color = TextSecondary
+            color = palette.textSecondary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
 
         Spacer(modifier = Modifier.height(16.dp))
@@ -530,13 +511,16 @@ private fun StandbyStatusCard(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Mic Mute Toggle Pill
             Row(
                 modifier = Modifier
                     .height(42.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(BentoControlInactive)
-                    .border(1.dp, if (config.micMuted) BentoBorder else Color(0x66A3E635), RoundedCornerShape(14.dp))
+                    .background(Color(0xFF232826))
+                    .border(
+                        1.dp,
+                        if (config.micMuted) palette.border else palette.accent.copy(alpha = 0.55f),
+                        RoundedCornerShape(14.dp)
+                    )
                     .clickable(onClick = onToggleMicMute)
                     .padding(horizontal = 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -545,38 +529,32 @@ private fun StandbyStatusCard(
                 Icon(
                     imageVector = if (config.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
                     contentDescription = "Toggle microphone",
-                    tint = if (config.micMuted) TextSecondary else LimeAccent,
+                    tint = if (config.micMuted) palette.textSecondary else palette.accent,
                     modifier = Modifier.size(18.dp)
                 )
                 Text(
-                    text = if (config.micMuted) "Mic Off" else "Mic Ready",
+                    text = if (config.micMuted) "Mic Off" else "Mic On",
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (config.micMuted) TextSecondary else TextPrimary
+                    color = if (config.micMuted) palette.textSecondary else palette.textPrimary
                 )
             }
 
-            // Optional Test Camera Button (binds preview-only temporarily)
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .height(42.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .background(LimeAccent)
+                    .background(palette.accent)
                     .clickable(onClick = onTestCamera),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Videocam,
-                    contentDescription = null,
-                    tint = ObsidianBg,
-                    modifier = Modifier.size(18.dp)
-                )
+                Icon(Icons.Rounded.Videocam, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
                     text = "Test Camera",
                     style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
-                    color = ObsidianBg
+                    color = palette.accentText
                 )
             }
         }

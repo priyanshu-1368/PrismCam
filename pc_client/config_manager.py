@@ -53,8 +53,9 @@ def make_default_source(
         "contrast": 0,         # -100..100
         "saturation": 0,       # -100..100
         "zoom": 100,           # 100..300 (%)
+        "usb_auto_connect": True,
         "audio_volume": 100,   # 0..100
-        "audio_muted": False,
+        "audio_muted": True,   # Mic OFF by default
     }
 
 
@@ -64,7 +65,7 @@ def default_config() -> dict[str, Any]:
     return {
         "general": {
             "language": "English",
-            "theme": "Rachni",           # "Rachni" | "Prism Lime"
+            "theme": "Prism Lime",       # Default across Android & PC
             "screenshots_dir": get_default_screenshots_dir(),
             "hide_from_capture": False,
             "minimize_to_tray_on_start": False,
@@ -83,8 +84,12 @@ def default_config() -> dict[str, Any]:
             "disable_ducking": True,
         },
         "video": {
-            "base_resolution": "1280x720",  # "1920x1080" | "1280x720" | "640x480"
-            "target_fps": 30,               # 60 | 30
+            "base_resolution": "1920x1080",  # 1280x720 | 1920x1080 | 2560x1440 (USB) | 3840x2160 (USB)
+            "target_fps": 60,                # 24 | 30 | 60
+            "codec": "Auto",                 # "Auto" | "H264" | "MJPEG"
+            "smart_quality": True,
+            "quality_preset": "Balanced",    # "Low" | "Balanced" | "Ultra"
+            "low_cpu_headless": False,
         },
         "advanced": {
             "process_priority": "Normal",   # "Normal" | "Above Normal" | "High"
