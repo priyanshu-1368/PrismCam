@@ -14,9 +14,11 @@ captures/
 *.jks
 *.keystore
 
-# PC Client & Driver Build Artifacts
+# PC Client & Driver Build Artifacts (do NOT ignore pc_client/assets/)
 pc_client/adb_bin/
 build/
 dist/
+PrismCam-Portable/
 release_bundle/
 *.spec
+prismcam_portable_config.json

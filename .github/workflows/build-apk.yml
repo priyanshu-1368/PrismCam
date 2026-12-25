@@ -43,7 +43,7 @@ jobs:
           retention-days: 30
 
   build-pc-client:
-    name: Build PrismCam Video Driver & PC Client
+    name: Build PrismCam Video Driver & Portable PC Client
     runs-on: windows-latest
 
     steps:
@@ -55,15 +55,15 @@ jobs:
         run: |
           cmake -S pc_client/virtual_cam_driver -B build_driver_x64 -A x64
           cmake --build build_driver_x64 --config Release --parallel
-          New-Item -ItemType Directory -Force -Path release_bundle | Out-Null
-          Copy-Item build_driver_x64/Release/PrismCamDriver_x64.dll release_bundle/PrismCamDriver_x64.dll -Force
+          New-Item -ItemType Directory -Force -Path PrismCam-Portable | Out-Null
+          Copy-Item build_driver_x64/Release/PrismCamDriver_x64.dll PrismCam-Portable/PrismCamDriver_x64.dll -Force
 
       - name: Build DirectShow Virtual Camera Driver (x86)
         shell: pwsh
         run: |
           cmake -S pc_client/virtual_cam_driver -B build_driver_x86 -A Win32
           cmake --build build_driver_x86 --config Release --parallel
-          Copy-Item build_driver_x86/Release/PrismCamDriver_x86.dll release_bundle/PrismCamDriver_x86.dll -Force
+          Copy-Item build_driver_x86/Release/PrismCamDriver_x86.dll PrismCam-Portable/PrismCamDriver_x86.dll -Force
 
       - name: Download and Bundle ADB (Google Platform Tools)
         shell: pwsh
@@ -82,32 +82,33 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Install Python dependencies and build PrismCam-Client.exe
+      - name: Install Python dependencies and build portable PrismCam-Client
         shell: pwsh
-        working-directory: pc_client
         run: |
           python -m pip install --upgrade pip
-          pip install customtkinter opencv-python numpy pillow pyinstaller
-          pyinstaller --noconfirm --clean --onefile --noconsole `
+          pip install PySide6 opencv-python-headless numpy psutil pillow pyinstaller
+          pyinstaller --noconfirm --onedir --windowed `
+            --icon="pc_client/assets/prismcam_icon.ico" `
+            --add-data "pc_client/assets;assets" `
+            --paths "pc_client" `
             --name PrismCam-Client `
-            --add-data "adb_bin;adb_bin" `
-            --collect-all customtkinter `
-            --hidden-import PIL._tkinter_finder `
-            pc_webcam.py
+            pc_client/pc_webcam.py
 
-      - name: Package Complete Release Bundle
+      - name: Assemble PrismCam-Portable Bundle
         shell: pwsh
         run: |
-          Copy-Item pc_client/dist/PrismCam-Client.exe release_bundle/PrismCam-Client.exe -Force
-          Copy-Item pc_client/scripts/Install_Driver.bat release_bundle/Install_Driver.bat -Force
-          Copy-Item pc_client/scripts/Uninstall_Driver.bat release_bundle/Uninstall_Driver.bat -Force
-          Write-Host "=== Release Bundle Contents ==="
-          Get-ChildItem release_bundle | Format-Table Name, Length
+          Copy-Item -Path "dist/PrismCam-Client/*" -Destination "PrismCam-Portable" -Recurse -Force
+          Copy-Item -Path "pc_client/assets" -Destination "PrismCam-Portable/assets" -Recurse -Force
+          Copy-Item -Path "pc_client/adb_bin" -Destination "PrismCam-Portable/adb_bin" -Recurse -Force
+          Copy-Item -Path "pc_client/scripts/Install_Driver.bat" -Destination "PrismCam-Portable/Install_Driver.bat" -Force
+          Copy-Item -Path "pc_client/scripts/Uninstall_Driver.bat" -Destination "PrismCam-Portable/Uninstall_Driver.bat" -Force
+          Write-Host "=== PrismCam-Portable Root Contents ==="
+          Get-ChildItem PrismCam-Portable | Format-Table Name, Length
 
-      - name: Upload PrismCam PC Client Bundle
+      - name: Upload PrismCam PC Portable Bundle
         uses: actions/upload-artifact@v4
         with:
-          name: PrismCam-PC-Client
-          path: release_bundle/
+          name: PrismCam-PC-Portable
+          path: PrismCam-Portable/
           if-no-files-found: error
           retention-days: 30
