@@ -108,7 +108,15 @@ void main() {
     uv = vec2(uv.x * c - uv.y * s, uv.x * s + uv.y * c);
     uv = uv + vec2(0.5, 0.5);
 
-    uv = fract(uv + uScroll);
+    // Bounds-check AFTER flip/rotate BEFORE crop/scroll to eliminate wrap/tile artifacts
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        gl_FragColor = vec4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    if (abs(uScroll.x) > 0.00001 || abs(uScroll.y) > 0.00001) {
+        uv = fract(uv + uScroll);
+    }
 
     // Crop/Pad discard
     if (uv.x < uCrop.x || uv.x > (1.0 - uCrop.z) || uv.y < uCrop.y || uv.y > (1.0 - uCrop.w)) {
@@ -195,8 +203,8 @@ def extract_shader_uniforms(source: Optional[dict[str, Any]], frame_w: int, fram
             (float(t.get("crop_bottom", 0)) + eff["crop_bottom"]) / max(frame_h, 1),
         ],
         "scroll": [
-            (eff["scroll_x"] * time.monotonic()) / max(frame_w, 1) if eff["scroll_x"] != 0.0 else 0.0,
-            (eff["scroll_y"] * time.monotonic()) / max(frame_h, 1) if eff["scroll_y"] != 0.0 else 0.0,
+            math.fmod(eff["scroll_x"] * time.monotonic(), max(frame_w, 1)) / max(frame_w, 1) if eff["scroll_x"] != 0.0 else 0.0,
+            math.fmod(eff["scroll_y"] * time.monotonic(), max(frame_h, 1)) / max(frame_h, 1) if eff["scroll_y"] != 0.0 else 0.0,
         ],
         "gamma": eff["gamma"],
         "contrast": eff["contrast"],

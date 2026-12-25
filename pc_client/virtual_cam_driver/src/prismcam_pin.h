@@ -94,10 +94,10 @@ private:
     AM_MEDIA_TYPE m_mediaType{};
     bool m_hasMediaType = false;
 
-    // Default negotiated format: 1280x720 @ 30 FPS RGB32 (BGRA)
+    // Default negotiated format: 1280x720 @ 60 FPS RGB32 (BGRA)
     int m_width = 1280;
     int m_height = 720;
-    int m_fps = 30;
+    int m_fps = 60;
     int m_bitCount = 32;
     bool m_topDown = false;
 

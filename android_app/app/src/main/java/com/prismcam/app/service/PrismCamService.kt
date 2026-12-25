@@ -520,6 +520,7 @@ class PrismCamService : LifecycleService() {
     fun setZoomRatio(ratio: Float) {
         _config.update { it.copy(zoomRatio = ratio) }
         cameraEngine.setZoomRatio(ratio)
+        syncServerMeta()
     }
 
     fun tapToFocus(normX: Float, normY: Float, lockAeAf: Boolean = false) {

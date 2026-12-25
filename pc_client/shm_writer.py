@@ -18,6 +18,7 @@ import threading
 import time
 from typing import Optional
 
+import av
 import numpy as np
 
 IS_WINDOWS = sys.platform == "win32"
@@ -103,8 +104,6 @@ class SharedMemoryWriter:
         # Single reusable BGRA output buffer (zero per-frame heap allocation)
         self._out_buf: Optional[np.ndarray] = None
         self._buf_shape: tuple[int, int] = (0, 0)
-        self._row_idx_cache: dict[tuple[int, int], np.ndarray] = {}
-        self._col_idx_cache: dict[tuple[int, int], np.ndarray] = {}
 
         self.available: bool = False
         self.error_message: str = ""
@@ -134,26 +133,20 @@ class SharedMemoryWriter:
         nh = max(int(round(src_h * scale)), 1)
 
         if nw != dst_w or nh != dst_h:
-            dst_bgra[:, :] = STANDBY_BGRA
+            # One 32-bit write per pixel is far cheaper than broadcasting 4 bytes
+            dst_bgra.view(np.uint32)[...] = STANDBY_BGRA.view(np.uint32)[0]
         ox = (dst_w - nw) // 2
         oy = (dst_h - nh) // 2
 
-        rk = (src_h, nh)
-        ck = (src_w, nw)
-        ry = self._row_idx_cache.get(rk)
-        if ry is None:
-            ry = (np.arange(nh, dtype=np.int32) * src_h) // nh
-            self._row_idx_cache[rk] = ry
-        cx = self._col_idx_cache.get(ck)
-        if cx is None:
-            cx = (np.arange(nw, dtype=np.int32) * src_w) // nw
-            self._col_idx_cache[ck] = cx
-
-        # DirectShow DIB is bottom-up: invert vertical index unless flip_v cancels it
-        rows = ry if flip_v else ry[::-1]
-        cols = cx[::-1] if flip_h else cx
-
-        dst_bgra[oy : oy + nh, ox : ox + nw] = src_bgra[rows][:, cols]
+        # FFmpeg (SIMD) bilinear resize: smoother than nearest-neighbour and about 2x faster
+        src = np.ascontiguousarray(src_bgra[:, ::-1] if flip_h else src_bgra)
+        scaled = (
+            av.VideoFrame.from_ndarray(src, format="bgra")
+            .reformat(width=nw, height=nh, interpolation="FAST_BILINEAR")
+            .to_ndarray()
+        )
+        # DirectShow DIB is bottom-up: invert vertically unless flip_v cancels it
+        dst_bgra[oy : oy + nh, ox : ox + nw] = scaled if flip_v else scaled[::-1]
 
     def _init_mapping(self) -> None:
         try:

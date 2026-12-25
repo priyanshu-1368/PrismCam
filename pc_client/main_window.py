@@ -116,11 +116,23 @@ class PrismCamMainWindow(QMainWindow):
         self._last_frame_bgra: Optional[np.ndarray] = None
         self._last_resolution: str = "--"
         self._rendered_fps: float = 0.0
+        self._last_preview_t: float = 0.0
         self._phone_frames_decoded: int = 0
         self._diag_logs: list[str] = []
         self._shortcuts: list[QShortcut] = []
         self._transform_clipboard: Optional[dict[str, Any]] = None
         self._quitting: bool = False
+
+        # Debounced config writer (500ms) for smooth filter slider drags
+        self._config_dirty: bool = False
+        self._save_config_timer = QTimer(self)
+        self._save_config_timer.setSingleShot(True)
+        self._save_config_timer.setInterval(500)
+        self._save_config_timer.timeout.connect(self._flush_save_config)
+
+        # Dedicated background Shared Memory writer thread (started at end of __init__)
+        self._shm_stop_event = threading.Event()
+        self._shm_thread = threading.Thread(target=self._shm_worker_loop, name="PrismCam-SHMWriter", daemon=True)
 
         # Open floating/modal live preview references
         self._projector: Optional[WindowedProjectorWindow] = None
@@ -172,6 +184,9 @@ class PrismCamMainWindow(QMainWindow):
         self._telemetry_timer.timeout.connect(self._tick_telemetry)
         self._telemetry_timer.start(1000)
         self._tick_telemetry()
+
+        # Start dedicated SHM writer thread now that all timers and UI attributes exist
+        self._shm_thread.start()
 
         if self.cfg["general"].get("minimize_to_tray_on_start", False) and self._tray is not None:
             QTimer.singleShot(0, self.hide)
@@ -286,7 +301,6 @@ class PrismCamMainWindow(QMainWindow):
 
         self.stream_btn = QPushButton(" Start")
         self.stream_btn.setObjectName("AccentButton")
-        self.stream_btn.setFixedHeight(26)
         self.stream_btn.clicked.connect(self._toggle_selected_stream)
 
         self.preview_off_btn = QPushButton(" Preview Off (Low CPU)")
@@ -298,6 +312,9 @@ class PrismCamMainWindow(QMainWindow):
         self.shot_btn = QPushButton(" Screenshot")
         self.shot_btn.setObjectName("ToolbarButton")
         self.shot_btn.clicked.connect(self._take_screenshot)
+
+        for btn in (self.props_btn, self.filters_btn, self.preview_off_btn, self.shot_btn, self.stream_btn):
+            btn.setFixedHeight(28)
 
         tb.addWidget(self.source_title_lbl)
         tb.addSpacing(6)
@@ -504,7 +521,7 @@ class PrismCamMainWindow(QMainWindow):
             self.source_status_lbl.setStyleSheet("color: #EF4444; font-size: 11px;")
 
         self.stream_btn.setText(" Stop" if running else " Start")
-        self.stream_btn.setObjectName("DangerButton" if running else "AccentButton")
+        self.stream_btn.setObjectName("StopButton" if running else "AccentButton")
         self.stream_btn.style().unpolish(self.stream_btn)
         self.stream_btn.style().polish(self.stream_btn)
         self.stream_btn.setIcon(load_svg_icon("stop" if running else "play_arrow", "#FFFFFF" if running else pal["accent_text"], 16))
@@ -719,6 +736,18 @@ class PrismCamMainWindow(QMainWindow):
             dlg.exec()
         finally:
             self._active_filters_dlg = None
+            self._flush_save_config()
+
+    def _schedule_save_config(self) -> None:
+        self._config_dirty = True
+        self._save_config_timer.start()
+
+    def _flush_save_config(self) -> None:
+        if self._save_config_timer.isActive():
+            self._save_config_timer.stop()
+        if self._config_dirty:
+            self._config_dirty = False
+            save_config(self.cfg)
 
     def _on_filters_updated(self, sid: str, av_filters: list, fx_filters: list) -> None:
         src = self._get_source(sid)
@@ -727,7 +756,7 @@ class PrismCamMainWindow(QMainWindow):
         src["av_filters"] = av_filters
         src["effect_filters"] = fx_filters
         recompute_effective_filter_state(src)
-        save_config(self.cfg)
+        self._schedule_save_config()
         self.preview_canvas.set_source(src)
         self.preview_canvas.update()
 
@@ -913,6 +942,39 @@ class PrismCamMainWindow(QMainWindow):
                 self.shm_writer.set_standby()
         self._update_toolbar_state()
 
+    def _shm_worker_loop(self) -> None:
+        last_seq = 0
+        last_sid = ""
+        while not self._shm_stop_event.is_set():
+            if self._test_pattern_timer.isActive():
+                time.sleep(0.016)
+                continue
+            sid = self._selected_source_id()
+            slot = self._frame_slots.get(sid)
+            if slot is None:
+                time.sleep(0.004)
+                continue
+            seq, frame_bgra, _w, _h, _fps, _ts = slot.snapshot()
+            if frame_bgra is None or (seq == last_seq and sid == last_sid):
+                time.sleep(0.002)
+                continue
+            last_seq = seq
+            last_sid = sid
+
+            src = self._get_source(sid)
+            tr = (src or {}).get("transform", {}) or {}
+            tw, th = self._parse_base_resolution(mode=str((src or {}).get("mode", "wifi")))
+            try:
+                self.shm_writer.write_frame_bgra(
+                    frame_bgra,
+                    target_w=tw,
+                    target_h=th,
+                    flip_h=bool(tr.get("flip_h", False)),
+                    flip_v=bool(tr.get("flip_v", False)),
+                )
+            except Exception:
+                pass
+
     def _pump_latest_frame(self) -> None:
         sid = self._selected_source_id()
         slot = self._frame_slots.get(sid)
@@ -929,34 +991,26 @@ class PrismCamMainWindow(QMainWindow):
         self._rendered_fps = fps
 
         src = self._get_source(sid)
-        tr = (src or {}).get("transform", {}) or {}
-        tw, th = self._parse_base_resolution(mode=str((src or {}).get("mode", "wifi")))
+        now = time.monotonic()
 
-        if not self._test_pattern_timer.isActive():
-            self.shm_writer.write_frame_bgra(
-                frame_bgra,
-                target_w=tw,
-                target_h=th,
-                flip_h=bool(tr.get("flip_h", False)),
-                flip_v=bool(tr.get("flip_v", False)),
-            )
-
-        # Skip GPU preview upload completely when hidden/minimized or Preview Off (Low CPU)
+        # Skip GPU preview upload when hidden/minimized or Preview Off; cap preview ~30 fps while virtual cam runs full 60 fps
         if (
             src
             and src.get("visible", True)
             and self.cfg["general"].get("preview_enabled", True)
             and self.isVisible()
             and not self.isMinimized()
+            and (now - self._last_preview_t) >= 0.030
         ):
+            self._last_preview_t = now
             self.preview_canvas.set_source(src)
             self.preview_canvas.set_frame_bgra(frame_bgra)
-        if self._projector and self._projector.isVisible():
-            self._projector.push_frame(frame_bgra, src)
-        if self._active_filters_dlg is not None:
-            self._active_filters_dlg.push_frame(frame_bgra)
-        if self._active_props_dlg is not None:
-            self._active_props_dlg.push_frame(frame_bgra)
+            if self._projector and self._projector.isVisible():
+                self._projector.push_frame(frame_bgra, src)
+            if self._active_filters_dlg is not None:
+                self._active_filters_dlg.push_frame(frame_bgra)
+            if self._active_props_dlg is not None:
+                self._active_props_dlg.push_frame(frame_bgra)
 
         if self._source_status.get(sid) != "connected":
             self._source_status[sid] = "connected"
@@ -1001,7 +1055,10 @@ class PrismCamMainWindow(QMainWindow):
 
     def _tick_telemetry(self) -> None:
         cpu = self._measure_process_cpu_percent()
-        self.telemetry_lbl.setText(f"CPU: {cpu:.1f}%, {self._rendered_fps:.2f} fps")
+        self.telemetry_lbl.setText(f"CPU: {cpu:.1f}%, {self._rendered_fps:.0f} fps")
+        # Same number, same moment, in both places
+        if self._source_status.get(self._selected_source_id()) == "connected":
+            self.source_status_lbl.setText(f"Connected • {self._last_resolution} • {self._rendered_fps:.0f} fps")
         ok, _ = get_driver_status()
         if ok:
             self.driver_badge_lbl.setText("Driver: PrismCam Video (Active)")
@@ -1211,6 +1268,8 @@ class PrismCamMainWindow(QMainWindow):
         QApplication.quit()
 
     def _cleanup_all(self) -> None:
+        self._flush_save_config()
+        self._shm_stop_event.set()
         self._frame_pump_timer.stop()
         self._test_pattern_timer.stop()
         self._watchdog_timer.stop()
@@ -1221,6 +1280,8 @@ class PrismCamMainWindow(QMainWindow):
             if w:
                 w.request_stop()
                 w.wait(1200)
+        if self._shm_thread.is_alive():
+            self._shm_thread.join(timeout=1.0)
         self.shm_writer.close()
         if self._tray is not None:
             self._tray.hide()

@@ -257,27 +257,46 @@ class FiltersDialog(QDialog):
                 return flt
         return None
 
-    def _remove_selected(self, bucket: str) -> None:
-        lw = self._widget_list(bucket)
-        row = lw.currentRow()
+    def _remove_by_id(self, bucket: str, fid: str) -> None:
         lst = self._bucket_list(bucket)
-        if 0 <= row < len(lst):
-            lst.pop(row)
-            self._active_filter_id = lst[min(row, len(lst) - 1)]["id"] if lst else None
-            self._emit_update()
-            self._refresh_lists()
-            self._rebuild_params()
+        idx = next((i for i, f in enumerate(lst) if f["id"] == fid), -1)
+        if idx < 0:
+            return
+        lst.pop(idx)
+        self._active_bucket = bucket
+        self._active_filter_id = lst[min(idx, len(lst) - 1)]["id"] if lst else None
+        self._emit_update()
+        self._refresh_lists()
+        self._rebuild_params()
 
-    def _move_selected(self, bucket: str, delta: int) -> None:
-        lw = self._widget_list(bucket)
-        row = lw.currentRow()
+    def _move_by_id(self, bucket: str, fid: str, delta: int) -> None:
         lst = self._bucket_list(bucket)
+        row = next((i for i, f in enumerate(lst) if f["id"] == fid), -1)
         new_row = row + delta
         if 0 <= row < len(lst) and 0 <= new_row < len(lst):
             lst[row], lst[new_row] = lst[new_row], lst[row]
-            self._active_filter_id = lst[new_row]["id"]
+            self._active_bucket = bucket
+            self._active_filter_id = fid
             self._emit_update()
             self._refresh_lists()
+
+    def _remove_selected(self, bucket: str) -> None:
+        if self._active_bucket == bucket and self._active_filter_id:
+            self._remove_by_id(bucket, self._active_filter_id)
+            return
+        lw = self._widget_list(bucket)
+        item = lw.currentItem()
+        if item is not None:
+            self._remove_by_id(bucket, item.data(Qt.UserRole))
+
+    def _move_selected(self, bucket: str, delta: int) -> None:
+        if self._active_bucket == bucket and self._active_filter_id:
+            self._move_by_id(bucket, self._active_filter_id, delta)
+            return
+        lw = self._widget_list(bucket)
+        item = lw.currentItem()
+        if item is not None:
+            self._move_by_id(bucket, item.data(Qt.UserRole), delta)
 
     def _show_ctx(self, bucket: str, pos: QPoint) -> None:
         global _FILTER_CLIPBOARD
@@ -293,11 +312,13 @@ class FiltersDialog(QDialog):
             self._active_bucket = bucket
             self._active_filter_id = fid
             menu.addSeparator()
-            menu.addAction("Duplicate").triggered.connect(lambda: self._duplicate_filter(bucket, fid))
-            menu.addAction("Rename").triggered.connect(lambda: self._rename_filter(bucket, fid))
-            menu.addAction("Remove").triggered.connect(lambda: self._remove_selected(bucket))
+            menu.addAction("Duplicate").triggered.connect(lambda _c=False, b=bucket, f=fid: self._duplicate_filter(b, f))
+            menu.addAction("Rename").triggered.connect(lambda _c=False, b=bucket, f=fid: self._rename_filter(b, f))
+            menu.addAction("Move Up").triggered.connect(lambda _c=False, b=bucket, f=fid: self._move_by_id(b, f, -1))
+            menu.addAction("Move Down").triggered.connect(lambda _c=False, b=bucket, f=fid: self._move_by_id(b, f, 1))
+            menu.addAction("Remove").triggered.connect(lambda _c=False, b=bucket, f=fid: self._remove_by_id(b, f))
             menu.addSeparator()
-            menu.addAction("Copy").triggered.connect(lambda: self._copy_filter(bucket, fid))
+            menu.addAction("Copy").triggered.connect(lambda _c=False, b=bucket, f=fid: self._copy_filter(b, f))
         if _FILTER_CLIPBOARD is not None and _FILTER_CLIPBOARD[0] == bucket:
             menu.addAction("Paste").triggered.connect(lambda: self._paste_filter(bucket))
         menu.exec(lw.mapToGlobal(pos))
@@ -402,36 +423,36 @@ class FiltersDialog(QDialog):
         self._emit_update()
         self._rebuild_params()
 
-    def _clear_params(self) -> None:
-        while self.params_layout.count():
-            item = self.params_layout.takeAt(0)
+    def _clear_params(self, layout=None) -> None:
+        layout = layout or self.params_layout
+        while layout.count():
+            item = layout.takeAt(0)
             w = item.widget()
             if w is not None:
+                w.hide()
                 w.deleteLater()
-            lay = item.layout()
-            if lay is not None:
-                while lay.count():
-                    sub = lay.takeAt(0)
-                    if sub.widget():
-                        sub.widget().deleteLater()
+            child = item.layout()
+            if child is not None:
+                self._clear_params(child)
+                child.deleteLater()
 
     def _add_float_slider(self, form: QFormLayout, label: str, flt: dict[str, Any], key: str, lo: float, hi: float, step: float = 0.01) -> None:
         p = flt["params"]
         cur = float(p.get(key, 0.0))
+        safe_step = max(float(step), 1e-4)
         row = QHBoxLayout()
         slider = QSlider(Qt.Horizontal)
-        scale = int(round(1.0 / step))
-        slider.setRange(int(round(lo * scale)), int(round(hi * scale)))
-        slider.setValue(int(round(cur * scale)))
+        slider.setRange(int(round(lo / safe_step)), int(round(hi / safe_step)))
+        slider.setValue(int(round(cur / safe_step)))
         spin = QDoubleSpinBox()
         spin.setRange(lo, hi)
-        spin.setSingleStep(step)
-        spin.setDecimals(2)
+        spin.setSingleStep(safe_step)
+        spin.setDecimals(2 if safe_step < 1.0 else 0)
         spin.setValue(cur)
         spin.setFixedWidth(82)
 
         def on_slide(v: int) -> None:
-            fv = v / scale
+            fv = float(v * safe_step)
             spin.blockSignals(True)
             spin.setValue(fv)
             spin.blockSignals(False)
@@ -440,7 +461,7 @@ class FiltersDialog(QDialog):
 
         def on_spin(fv: float) -> None:
             slider.blockSignals(True)
-            slider.setValue(int(round(fv * scale)))
+            slider.setValue(int(round(fv / safe_step)))
             slider.blockSignals(False)
             p[key] = fv
             self._emit_update()

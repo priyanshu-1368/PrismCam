@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -65,7 +65,6 @@ class PrismCamControlsDock(QDockWidget):
         self._icon_color = icon_color
         self._accent = accent_color
         self._suppress_close_signal = False
-        self._zoom_val = 1.0
 
         host = QWidget()
         root = QVBoxLayout(host)
@@ -138,22 +137,25 @@ class PrismCamControlsDock(QDockWidget):
         self.wb_combo.currentTextChanged.connect(lambda t: self.control_requested.emit("wb", t.lower()))
         root.addWidget(self.wb_combo)
 
-        # Zoom controls
-        zoom_row = QHBoxLayout()
-        self.zoom_out_btn = QPushButton()
-        self.zoom_out_btn.setIcon(load_svg_icon("zoom_out", self._icon_color, 16))
-        self.zoom_out_btn.setObjectName("SecondaryButton")
-        self.zoom_out_btn.clicked.connect(lambda: self.control_requested.emit("zoom_out", None))
+        # Zoom slider (1.00x - 8.00x, the phone clamps to what its lens supports)
+        zoom_hdr = QHBoxLayout()
+        zoom_hdr.addWidget(QLabel("Zoom"))
+        zoom_hdr.addStretch()
         self.zoom_lbl = QLabel("1.00x")
-        self.zoom_lbl.setAlignment(Qt.AlignCenter)
-        self.zoom_in_btn = QPushButton()
-        self.zoom_in_btn.setIcon(load_svg_icon("zoom_in", self._icon_color, 16))
-        self.zoom_in_btn.setObjectName("SecondaryButton")
-        self.zoom_in_btn.clicked.connect(lambda: self.control_requested.emit("zoom_in", None))
-        zoom_row.addWidget(self.zoom_out_btn)
-        zoom_row.addWidget(self.zoom_lbl, 1)
-        zoom_row.addWidget(self.zoom_in_btn)
-        root.addLayout(zoom_row)
+        zoom_hdr.addWidget(self.zoom_lbl)
+        root.addLayout(zoom_hdr)
+
+        # Send at most ~10 requests per second while dragging
+        self._zoom_timer = QTimer(self)
+        self._zoom_timer.setSingleShot(True)
+        self._zoom_timer.setInterval(100)
+        self._zoom_timer.timeout.connect(
+            lambda: self.control_requested.emit("zoom", f"{self.zoom_slider.value() / 100:.2f}")
+        )
+        self.zoom_slider = QSlider(Qt.Horizontal)
+        self.zoom_slider.setRange(100, 800)
+        self.zoom_slider.valueChanged.connect(self._on_zoom_change)
+        root.addWidget(self.zoom_slider)
 
         # Manual Focus slider
         mf_hdr = QHBoxLayout()
@@ -183,8 +185,6 @@ class PrismCamControlsDock(QDockWidget):
         self.bat_icon.setPixmap(load_svg_pixmap("battery_std", accent_color, 14))
         self.bat_lbl.setStyleSheet(f"color: {accent_color}; font-weight: 700; font-size: 11px;")
         self.refresh_btn.setIcon(load_svg_icon("refresh", icon_color, 16))
-        self.zoom_in_btn.setIcon(load_svg_icon("zoom_in", icon_color, 16))
-        self.zoom_out_btn.setIcon(load_svg_icon("zoom_out", icon_color, 16))
         for b, ic in self._btns:
             b.setIcon(load_svg_icon(ic, icon_color, 16))
 
@@ -194,9 +194,11 @@ class PrismCamControlsDock(QDockWidget):
         self.model_lbl.setText(model)
         if bat is not None:
             self.bat_lbl.setText(f"{int(bat)}%")
-        if "zoom" in meta:
+        if "zoom" in meta and not self.zoom_slider.isSliderDown() and not self._zoom_timer.isActive():
             z = float(meta["zoom"])
-            self._zoom_val = z
+            self.zoom_slider.blockSignals(True)
+            self.zoom_slider.setValue(int(round(z * 100)))
+            self.zoom_slider.blockSignals(False)
             self.zoom_lbl.setText(f"{z:.2f}x")
         if "ev" in meta:
             ev = float(meta["ev"])
@@ -204,6 +206,11 @@ class PrismCamControlsDock(QDockWidget):
             self.ev_slider.setValue(int(round(ev * 10)))
             self.ev_slider.blockSignals(False)
             self.ev_val_lbl.setText(f"{ev:+.1f} EV")
+
+    def _on_zoom_change(self, v: int) -> None:
+        self.zoom_lbl.setText(f"{v / 100:.2f}x")
+        if not self._zoom_timer.isActive():
+            self._zoom_timer.start()
 
     def _on_ev_change(self, v: int) -> None:
         ev = v / 10.0

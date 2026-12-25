@@ -59,14 +59,14 @@ struct VideoPreset {
 };
 
 constexpr VideoPreset kSupportedPresets[] = {
-    {1280, 720, 30, 32},   // Default (index 0) - OBS / Chromium preferred
+    {1280, 720, 60, 32},   // Default (index 0) - HD 60 RGB32
+    {1920, 1080, 60, 32},  // Full HD 60 RGB32 (prioritized over 30 FPS)
+    {1280, 720, 30, 32},   // HD 30 RGB32
     {1920, 1080, 30, 32},  // Full HD 30 RGB32
-    {1280, 720, 60, 32},   // HD 60 RGB32
-    {1920, 1080, 60, 32},  // Full HD 60 RGB32
-    {2560, 1440, 30, 32},  // 1440p 30 RGB32 (USB)
     {2560, 1440, 60, 32},  // 1440p 60 RGB32 (USB)
-    {3840, 2160, 30, 32},  // 4K 30 RGB32 (USB)
+    {2560, 1440, 30, 32},  // 1440p 30 RGB32 (USB)
     {3840, 2160, 60, 32},  // 4K 60 RGB32 (USB)
+    {3840, 2160, 30, 32},  // 4K 30 RGB32 (USB)
     {1280, 720, 30, 24},   // HD 30 RGB24 fallback
     {1920, 1080, 30, 24}   // Full HD 30 RGB24 fallback
 };

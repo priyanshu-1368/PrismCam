@@ -43,6 +43,9 @@ private:
     ULONGLONG m_lastOpenAttemptMs = 0;
     uint64_t m_animTick = 0;
     std::vector<uint8_t> m_scratch;
+    std::vector<int> m_xMap;
+    int m_cachedSrcW = 0;
+    int m_cachedDstW = 0;
 };
 
 } // namespace prismcam

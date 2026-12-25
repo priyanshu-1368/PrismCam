@@ -1,5 +1,7 @@
 package com.prismcam.app.engine
 
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.CoroutineStart
 import android.os.Build
 import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
@@ -72,7 +74,7 @@ class MjpegHttpServer(
     )
     private val h264Flow = MutableSharedFlow<StreamPacket>(
         replay = 0,
-        extraBufferCapacity = 2,
+        extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
@@ -308,6 +310,10 @@ class MjpegHttpServer(
 
         lastClientAddress.set(remoteIp)
         h264Sockets.add(socket)
+        val inbox = Channel<StreamPacket>(capacity = 8, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+        val feeder = CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
+            h264Flow.collect { inbox.trySend(it) }
+        }
         notifyClientCountChanged()
         onH264ClientJoined?.invoke()
 
@@ -330,7 +336,7 @@ class MjpegHttpServer(
 
             while (currentCoroutineContext().isActive && !socket.isClosed && socket.isConnected && !socket.isOutputShutdown) {
                 val pkt = withTimeoutOrNull(1_200L) {
-                    h264Flow.first { it.sequence > lastSentSequence }
+                    inbox.receive()
                 }
                 if (pkt == null) {
                     idleCycles++
@@ -374,6 +380,7 @@ class MjpegHttpServer(
         } catch (_: IOException) {
             // Broken pipe
         } finally {
+            feeder.cancel()
             val removed = h264Sockets.remove(socket)
             closeClientQuietly(socket)
             if (!hasActiveClients()) {

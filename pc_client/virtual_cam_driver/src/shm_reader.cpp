@@ -180,6 +180,17 @@ void SharedMemReader::BlitBgraToOutput(
     const int dstBpp = (dstBitCount == 24) ? 3 : 4;
     const int dstStride = dstW * dstBpp;
 
+    // Precompute horizontal column map once per (srcW, dstW) change to eliminate inner-loop division
+    if (srcW != m_cachedSrcW || dstW != m_cachedDstW || static_cast<int>(m_xMap.size()) != dstW) {
+        m_xMap.resize(static_cast<size_t>(dstW));
+        for (int x = 0; x < dstW; ++x) {
+            m_xMap[static_cast<size_t>(x)] = ((x * srcW) / dstW) * 4;
+        }
+        m_cachedSrcW = srcW;
+        m_cachedDstW = dstW;
+    }
+    const int* xMap = m_xMap.data();
+
     for (int y = 0; y < dstH; ++y) {
         const int sampleY = (y * srcH) / dstH;
         const int mappedSrcY = dstTopDown ? (srcH - 1 - sampleY) : sampleY;
@@ -190,7 +201,7 @@ void SharedMemReader::BlitBgraToOutput(
             std::memcpy(dstRow, srcRow, static_cast<size_t>(dstStride));
         } else if (dstBpp == 4) {
             for (int x = 0; x < dstW; ++x) {
-                const int sx = ((x * srcW) / dstW) * 4;
+                const int sx = xMap[x];
                 const int dx = x * 4;
                 dstRow[dx] = srcRow[sx];
                 dstRow[dx + 1] = srcRow[sx + 1];
@@ -199,7 +210,7 @@ void SharedMemReader::BlitBgraToOutput(
             }
         } else {
             for (int x = 0; x < dstW; ++x) {
-                const int sx = ((x * srcW) / dstW) * 4;
+                const int sx = xMap[x];
                 const int dx = x * 3;
                 dstRow[dx] = srcRow[sx];
                 dstRow[dx + 1] = srcRow[sx + 1];

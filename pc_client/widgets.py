@@ -266,8 +266,11 @@ class SourceRowWidget(QWidget):
 
         # Live Phone Battery Pill
         self.bat_pill = QFrame()
+        self.bat_pill.setObjectName("BatteryPill")
+        self.bat_pill.setFixedHeight(18)
         self.bat_pill.setStyleSheet(
-            f"background: rgba(163, 230, 53, 0.12); border: 1px solid {accent_color}; border-radius: 7px;"
+            f"QFrame#BatteryPill {{ background: rgba(163, 230, 53, 0.12); border: 1px solid {accent_color}; border-radius: 8px; }}"
+            " QLabel { border: none; background: transparent; }"
         )
         bp = QHBoxLayout(self.bat_pill)
         bp.setContentsMargins(4, 1, 5, 1)

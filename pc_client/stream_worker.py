@@ -16,6 +16,7 @@ from __future__ import annotations
 import http.client
 import json
 import socket
+import sys
 import threading
 import time
 from typing import Any, Optional
@@ -194,7 +195,18 @@ def _qimage_to_bgra(img: QImage) -> Optional[np.ndarray]:
 
 
 def _create_low_latency_h264_codec() -> Any:
-    ctx = av.CodecContext.create("h264", "r")
+    ctx = None
+    if sys.platform == "win32":
+        try:
+            from av.codec.hwaccel import HWAccel
+
+            ctx = av.CodecContext.create(
+                "h264", "r", hwaccel=HWAccel(device_type="d3d11va", allow_software_fallback=True)
+            )
+        except Exception:
+            ctx = None
+    if ctx is None:
+        ctx = av.CodecContext.create("h264", "r")
     # MANDATORY SLICE threading (NEVER FRAME — FRAME adds 3-8 frames of instant lag!)
     ctx.thread_type = "SLICE"
     ctx.thread_count = 2
@@ -268,6 +280,11 @@ class MjpegStreamWorker(QThread):
     def _emit_log(self, msg: str) -> None:
         self.log_message.emit(self.source_id, f"[{time.strftime('%H:%M:%S')}] {msg}")
 
+    def _poll_status(self, host: str, port: int) -> None:
+        meta = fetch_phone_status(host, port, self._bind_ip, timeout=0.6)
+        if meta and not self._stop_event.is_set():
+            self.phone_meta.emit(self.source_id, meta)
+
     def _stream_h264_raw_socket(self, host: str, port: int) -> tuple[bool, str]:
         if av is None:
             self._emit_log("PyAV unavailable — falling back to MJPEG.")
@@ -320,9 +337,9 @@ class MjpegStreamWorker(QThread):
 
                         if (now - last_meta_t) >= 3.0:
                             last_meta_t = now
-                            meta = fetch_phone_status(host, port, self._bind_ip, timeout=0.6)
-                            if meta:
-                                self.phone_meta.emit(self.source_id, meta)
+                            threading.Thread(
+                                target=self._poll_status, args=(host, port), daemon=True
+                            ).start()
 
             if leftover:
                 feed_bytes(leftover)
