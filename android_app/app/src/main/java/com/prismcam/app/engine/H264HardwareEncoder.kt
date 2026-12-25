@@ -66,12 +66,22 @@ class H264HardwareEncoder(
                 )
                 setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate)
                 setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
+                setInteger(MediaFormat.KEY_OPERATING_RATE, safeFps)
                 setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                 setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
                 setInteger(
                     MediaFormat.KEY_BITRATE_MODE,
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
                 )
+                // MANDATORY 0 B-frames for zero-reorder <100ms streaming latency
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                } else {
+                    setInteger(
+                        MediaFormat.KEY_PROFILE,
+                        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+                    )
+                }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LATENCY, 0)
                 }

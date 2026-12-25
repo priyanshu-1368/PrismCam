@@ -72,7 +72,7 @@ class MjpegHttpServer(
     )
     private val h264Flow = MutableSharedFlow<StreamPacket>(
         replay = 0,
-        extraBufferCapacity = 8,
+        extraBufferCapacity = 2,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
@@ -234,7 +234,7 @@ class MjpegHttpServer(
         try {
             socket.tcpNoDelay = true
             socket.keepAlive = true
-            socket.sendBufferSize = 256 * 1024
+            socket.sendBufferSize = 64 * 1024
             socket.soTimeout = 5_000
 
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII))
@@ -303,6 +303,7 @@ class MjpegHttpServer(
     private suspend fun streamH264(socket: Socket, output: BufferedOutputStream, remoteIp: String) {
         socket.tcpNoDelay = true
         socket.keepAlive = true
+        socket.sendBufferSize = 64 * 1024
         socket.soTimeout = 4_000
 
         lastClientAddress.set(remoteIp)
@@ -313,7 +314,7 @@ class MjpegHttpServer(
         try {
             val headers = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Server: PrismCam/3.0\r\n")
+                append("Server: PrismCam/3.1\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                 append("Pragma: no-cache\r\n")
@@ -343,6 +344,14 @@ class MjpegHttpServer(
                     continue
                 }
                 idleCycles = 0
+
+                // Drop intermediate non-IDR frames if this socket fell behind so lag never accumulates
+                if (lastSentSequence >= 0L && pkt.sequence > lastSentSequence + 1L && !pkt.isKeyFrame) {
+                    onH264ClientJoined?.invoke()
+                    waitedForKeyFrame = false
+                    lastSentSequence = pkt.sequence
+                    continue
+                }
                 lastSentSequence = pkt.sequence
 
                 if (!waitedForKeyFrame) {
@@ -526,7 +535,7 @@ class MjpegHttpServer(
             else -> "720p"
         }
         val json = """
-            {"app":"PrismCam","version":"3.0","deviceModel":"$deviceModelName","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size},"zoom":${statusZoom.get()},"ev":${statusEv.get()},"flash":${statusFlash.get()},"mirror":${statusMirror.get()},"oled":${statusOled.get()},"wb":"${statusWb.get()}","focusMode":"${statusFocusMode.get()}"}
+            {"app":"PrismCam","version":"3.1","port":$port,"deviceModel":"$deviceModelName","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size},"zoom":${statusZoom.get()},"ev":${statusEv.get()},"flash":${statusFlash.get()},"mirror":${statusMirror.get()},"oled":${statusOled.get()},"wb":"${statusWb.get()}","focusMode":"${statusFocusMode.get()}"}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
         val header = buildString {

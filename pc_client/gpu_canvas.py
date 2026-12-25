@@ -36,7 +36,9 @@ from PySide6.QtOpenGL import (
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
-VERT_SHADER = """
+from config_manager import recompute_effective_filter_state
+
+VERT_SHADER = """#version 120
 attribute vec2 aPos;
 attribute vec2 aTex;
 varying vec2 vTex;
@@ -46,10 +48,7 @@ void main() {
 }
 """
 
-FRAG_SHADER = """
-#ifdef GL_ES
-precision mediump float;
-#endif
+FRAG_SHADER = """#version 120
 uniform sampler2D uTex;
 uniform vec2 uTexelSize;
 uniform vec2 uFlip;          // (flipH ? -1 : 1, flipV ? -1 : 1)
@@ -184,93 +183,51 @@ def _hex_to_rgb_vec(hex_str: str, fallback: tuple[float, float, float]) -> tuple
 
 def extract_shader_uniforms(source: Optional[dict[str, Any]], frame_w: int, frame_h: int) -> dict[str, Any]:
     t = (source or {}).get("transform", {}) or {}
-    u: dict[str, Any] = {
+    eff = recompute_effective_filter_state(source)
+    return {
         "flip_x": -1.0 if bool(t.get("flip_h", False)) else 1.0,
         "flip_y": -1.0 if bool(t.get("flip_v", False)) else 1.0,
         "rotation_rad": math.radians(float(t.get("rotation", 0.0))),
         "crop": [
-            float(t.get("crop_left", 0)) / max(frame_w, 1),
-            float(t.get("crop_top", 0)) / max(frame_h, 1),
-            float(t.get("crop_right", 0)) / max(frame_w, 1),
-            float(t.get("crop_bottom", 0)) / max(frame_h, 1),
+            (float(t.get("crop_left", 0)) + eff["crop_left"]) / max(frame_w, 1),
+            (float(t.get("crop_top", 0)) + eff["crop_top"]) / max(frame_h, 1),
+            (float(t.get("crop_right", 0)) + eff["crop_right"]) / max(frame_w, 1),
+            (float(t.get("crop_bottom", 0)) + eff["crop_bottom"]) / max(frame_h, 1),
         ],
-        "scroll": [0.0, 0.0],
-        "gamma": 0.0,
-        "contrast": 0.0,
-        "brightness": 0.0,
-        "saturation": 0.0,
-        "hue_rad": 0.0,   # STRICT identity default!
-        "opacity": 1.0,
-        "color_mult": (1.0, 1.0, 1.0),
-        "color_add": (0.0, 0.0, 0.0),
-        "chroma_on": 0,
-        "chroma_color": (0.0, 1.0, 0.0),
-        "chroma_sim": 0.4,
-        "chroma_smooth": 0.08,
-        "chroma_spill": 0.1,
-        "ckey_on": 0,
-        "ckey_color": (0.0, 1.0, 0.0),
-        "ckey_sim": 0.08,
-        "ckey_smooth": 0.01,
-        "luma_on": 0,
-        "luma_min": 0.0,
-        "luma_min_smooth": 0.0,
-        "luma_max": 1.0,
-        "luma_max_smooth": 0.0,
-        "sharpen": 0.0,
+        "scroll": [
+            (eff["scroll_x"] * time.monotonic()) / max(frame_w, 1) if eff["scroll_x"] != 0.0 else 0.0,
+            (eff["scroll_y"] * time.monotonic()) / max(frame_h, 1) if eff["scroll_y"] != 0.0 else 0.0,
+        ],
+        "gamma": eff["gamma"],
+        "contrast": eff["contrast"],
+        "brightness": eff["brightness"],
+        "saturation": eff["saturation"],
+        "hue_rad": eff["hue_rad"],
+        "opacity": eff["opacity"],
+        "color_mult": eff["color_multiply"],
+        "color_add": eff["color_add"],
+        "chroma_on": 1 if eff["chroma_key_enabled"] else 0,
+        "chroma_color": eff["chroma_color"],
+        "chroma_sim": eff["chroma_sim"],
+        "chroma_smooth": eff["chroma_smooth"],
+        "chroma_spill": eff["chroma_spill"],
+        "ckey_on": 1 if eff["color_key_enabled"] else 0,
+        "ckey_color": eff["color_key_color"],
+        "ckey_sim": eff["color_key_sim"],
+        "ckey_smooth": eff["color_key_smooth"],
+        "luma_on": 1 if eff["luma_key_enabled"] else 0,
+        "luma_min": eff["luma_min"],
+        "luma_min_smooth": eff["luma_min_smooth"],
+        "luma_max": eff["luma_max"],
+        "luma_max_smooth": eff["luma_max_smooth"],
+        "sharpen": eff["sharpen"],
     }
-
-    now_t = time.monotonic()
-    for flt in (source or {}).get("effect_filters", []):
-        if not isinstance(flt, dict) or not flt.get("enabled", True):
-            continue
-        ftype = flt.get("type", "")
-        p = flt.get("params", {}) or {}
-        if ftype == "Color Correction":
-            u["gamma"] = float(p.get("gamma", 0.0))
-            u["contrast"] = float(p.get("contrast", 0.0))
-            u["brightness"] = float(p.get("brightness", 0.0))
-            u["saturation"] = float(p.get("saturation", 0.0))
-            u["hue_rad"] = math.radians(float(p.get("hue_shift", 0.0)))
-            u["opacity"] = float(p.get("opacity", 1.0))
-            u["color_mult"] = _hex_to_rgb_vec(p.get("color_multiply", "#FFFFFF"), (1.0, 1.0, 1.0))
-            u["color_add"] = _hex_to_rgb_vec(p.get("color_add", "#000000"), (0.0, 0.0, 0.0))
-        elif ftype == "Chroma Key":
-            u["chroma_on"] = 1
-            u["chroma_color"] = _hex_to_rgb_vec(p.get("key_color", "#00FF00"), (0.0, 1.0, 0.0))
-            u["chroma_sim"] = float(p.get("similarity", 400)) / 1000.0
-            u["chroma_smooth"] = float(p.get("smoothness", 80)) / 1000.0
-            u["chroma_spill"] = float(p.get("spill", 100)) / 1000.0
-            u["opacity"] *= float(p.get("opacity", 1.0))
-        elif ftype == "Color Key":
-            u["ckey_on"] = 1
-            u["ckey_color"] = _hex_to_rgb_vec(p.get("key_color", "#00FF00"), (0.0, 1.0, 0.0))
-            u["ckey_sim"] = float(p.get("similarity", 80)) / 1000.0
-            u["ckey_smooth"] = float(p.get("smoothness", 1)) / 1000.0
-            u["opacity"] *= float(p.get("opacity", 1.0))
-        elif ftype == "Luma Key":
-            u["luma_on"] = 1
-            u["luma_min"] = float(p.get("luma_min", 0.0))
-            u["luma_min_smooth"] = float(p.get("luma_min_smooth", 0.0))
-            u["luma_max"] = float(p.get("luma_max", 1.0))
-            u["luma_max_smooth"] = float(p.get("luma_max_smooth", 0.0))
-        elif ftype == "Sharpen":
-            u["sharpen"] = float(p.get("sharpness", 0.08))
-        elif ftype == "Crop/Pad":
-            u["crop"][0] += float(p.get("left", 0)) / max(frame_w, 1)
-            u["crop"][1] += float(p.get("top", 0)) / max(frame_h, 1)
-            u["crop"][2] += float(p.get("right", 0)) / max(frame_w, 1)
-            u["crop"][3] += float(p.get("bottom", 0)) / max(frame_h, 1)
-        elif ftype == "Scroll":
-            sx = float(p.get("speed_x", 0.0))
-            sy = float(p.get("speed_y", 0.0))
-            u["scroll"] = [(sx * now_t) / max(frame_w, 1), (sy * now_t) / max(frame_h, 1)]
-    return u
 
 
 class GpuPreviewCanvas(QOpenGLWidget):
     context_action = Signal(str, object)
-    transform_dragged = Signal(float, float, float, float)  # pos_x, pos_y, scale_x, scale_y
+    transform_dragged = Signal(float, float, float, float)
+    gl_error = Signal(str)
 
     def __init__(self, parent: Optional[QWidget] = None, interactive: bool = True) -> None:
         super().__init__(parent)
@@ -343,12 +300,18 @@ class GpuPreviewCanvas(QOpenGLWidget):
                 return
             self._program = QOpenGLShaderProgram(self)
             if not self._program.addShaderFromSourceCode(QOpenGLShader.Vertex, VERT_SHADER):
+                self.gl_error.emit(f"GL Vertex Shader error: {self._program.log()}")
+                self._gl_ok = False
                 return
             if not self._program.addShaderFromSourceCode(QOpenGLShader.Fragment, FRAG_SHADER):
+                self.gl_error.emit(f"GL Fragment Shader error: {self._program.log()}")
+                self._gl_ok = False
                 return
             self._program.bindAttributeLocation("aPos", 0)
             self._program.bindAttributeLocation("aTex", 1)
             if not self._program.link():
+                self.gl_error.emit(f"GL Shader Link error: {self._program.log()}")
+                self._gl_ok = False
                 return
 
             verts = np.array([
@@ -367,12 +330,12 @@ class GpuPreviewCanvas(QOpenGLWidget):
         except Exception:
             self._gl_ok = False
 
-    def _upload_texture_if_needed(self) -> None:
+    def _upload_texture_if_needed(self, gl) -> None:
         if not self._frame_dirty or self._frame_bgra is None:
             return
-        frame = self._frame_bgra
+        frame = np.ascontiguousarray(self._frame_bgra)
         h, w = frame.shape[:2]
-        # Format_ARGB32 on little-endian Windows is exact B, G, R, A (zero copy swap!)
+        gl.glPixelStorei(0x0CF5, 1)  # GL_UNPACK_ALIGNMENT = 1
         qimg = QImage(frame.data, w, h, w * 4, QImage.Format_ARGB32)
         if self._texture is None or self._tex_size != (w, h):
             if self._texture is not None:
@@ -417,92 +380,101 @@ class GpuPreviewCanvas(QOpenGLWidget):
             painter.end()
             return
 
+        gl_rendered = False
         if self._gl_ok and self._program is not None and self._vbo is not None:
-            painter.beginNativePainting()
-            gl = self.context().functions()
-            self._upload_texture_if_needed()
-            if self._texture is not None:
-                dpr = self.devicePixelRatioF()
-                t = (self._source or {}).get("transform", {}) or {}
-                sx = max(0.05, float(t.get("scale_x", 1.0)))
-                sy = max(0.05, float(t.get("scale_y", 1.0)))
-                ox = float(t.get("pos_x", 0.0)) / 1920.0
-                oy = float(t.get("pos_y", 0.0)) / 1080.0
+            try:
+                painter.beginNativePainting()
+                gl = self.context().functions()
+                self._upload_texture_if_needed(gl)
+                if self._texture is not None:
+                    dpr = self.devicePixelRatioF()
+                    t = (self._source or {}).get("transform", {}) or {}
+                    sx = max(0.05, float(t.get("scale_x", 1.0)))
+                    sy = max(0.05, float(t.get("scale_y", 1.0)))
+                    ox = float(t.get("pos_x", 0.0)) / 1920.0
+                    oy = float(t.get("pos_y", 0.0)) / 1080.0
 
-                # Preserve frame aspect inside 16:9 stage
-                src_r = self._frame_w / max(self._frame_h, 1)
-                dst_r = 16.0 / 9.0
-                if src_r > dst_r:
-                    fit_w, fit_h = stage.width(), int(stage.width() / src_r)
-                else:
-                    fit_h, fit_w = stage.height(), int(stage.height() * src_r)
+                    src_r = self._frame_w / max(self._frame_h, 1)
+                    dst_r = 16.0 / 9.0
+                    if src_r > dst_r:
+                        fit_w, fit_h = stage.width(), int(stage.width() / src_r)
+                    else:
+                        fit_h, fit_w = stage.height(), int(stage.height() * src_r)
 
-                vw = int(fit_w * sx)
-                vh = int(fit_h * sy)
-                vx = stage.x() + (stage.width() - vw) // 2 + int(ox * stage.width())
-                vy_top = stage.y() + (stage.height() - vh) // 2 + int(oy * stage.height())
-                self._last_box_rect = QRectF(vx, vy_top, vw, vh)
+                    vw = int(fit_w * sx)
+                    vh = int(fit_h * sy)
+                    vx = stage.x() + (stage.width() - vw) // 2 + int(ox * stage.width())
+                    vy_top = stage.y() + (stage.height() - vh) // 2 + int(oy * stage.height())
+                    self._last_box_rect = QRectF(vx, vy_top, vw, vh)
 
-                # OpenGL viewport origin is bottom-left
-                gl_vy = int((self.height() - (vy_top + vh)) * dpr)
-                gl.glViewport(int(vx * dpr), gl_vy, int(vw * dpr), int(vh * dpr))
-                gl.glEnable(0x0BE2)  # GL_BLEND
-                gl.glBlendFunc(0x0302, 0x0303)  # SRC_ALPHA, ONE_MINUS_SRC_ALPHA
+                    gl_vy = int((self.height() - (vy_top + vh)) * dpr)
+                    gl.glViewport(int(vx * dpr), gl_vy, int(vw * dpr), int(vh * dpr))
+                    gl.glEnable(0x0BE2)
+                    gl.glBlendFunc(0x0302, 0x0303)
 
-                u = extract_shader_uniforms(self._source, self._frame_w, self._frame_h)
-                self._program.bind()
-                self._texture.bind(0)
-                self._program.setUniformValue("uTex", 0)
-                self._program.setUniformValue("uTexelSize", 1.0 / max(self._frame_w, 1), 1.0 / max(self._frame_h, 1))
-                self._program.setUniformValue("uFlip", float(u["flip_x"]), float(u["flip_y"]))
-                self._program.setUniformValue("uRotation", float(u["rotation_rad"]))
-                crop = u["crop"]
-                self._program.setUniformValue("uCrop", float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3]))
-                self._program.setUniformValue("uScroll", float(u["scroll"][0]), float(u["scroll"][1]))
-                self._program.setUniformValue("uGamma", float(u["gamma"]))
-                self._program.setUniformValue("uContrast", float(u["contrast"]))
-                self._program.setUniformValue("uBrightness", float(u["brightness"]))
-                self._program.setUniformValue("uSaturation", float(u["saturation"]))
-                self._program.setUniformValue("uHueShift", float(u["hue_rad"]))
-                self._program.setUniformValue("uOpacity", float(u["opacity"]))
-                cm = u["color_mult"]
-                ca = u["color_add"]
-                self._program.setUniformValue("uColorMult", float(cm[0]), float(cm[1]), float(cm[2]))
-                self._program.setUniformValue("uColorAdd", float(ca[0]), float(ca[1]), float(ca[2]))
-                self._program.setUniformValue("uChromaEnabled", int(u["chroma_on"]))
-                cc = u["chroma_color"]
-                self._program.setUniformValue("uChromaColor", float(cc[0]), float(cc[1]), float(cc[2]))
-                self._program.setUniformValue("uChromaSim", float(u["chroma_sim"]))
-                self._program.setUniformValue("uChromaSmooth", float(u["chroma_smooth"]))
-                self._program.setUniformValue("uChromaSpill", float(u["chroma_spill"]))
-                self._program.setUniformValue("uColorKeyEnabled", int(u["ckey_on"]))
-                ck = u["ckey_color"]
-                self._program.setUniformValue("uColorKeyColor", float(ck[0]), float(ck[1]), float(ck[2]))
-                self._program.setUniformValue("uColorKeySim", float(u["ckey_sim"]))
-                self._program.setUniformValue("uColorKeySmooth", float(u["ckey_smooth"]))
-                self._program.setUniformValue("uLumaEnabled", int(u["luma_on"]))
-                self._program.setUniformValue("uLumaMin", float(u["luma_min"]))
-                self._program.setUniformValue("uLumaMinSmooth", float(u["luma_min_smooth"]))
-                self._program.setUniformValue("uLumaMax", float(u["luma_max"]))
-                self._program.setUniformValue("uLumaMaxSmooth", float(u["luma_max_smooth"]))
-                self._program.setUniformValue("uSharpen", float(u["sharpen"]))
+                    u = extract_shader_uniforms(self._source, self._frame_w, self._frame_h)
+                    self._program.bind()
+                    self._texture.bind(0)
+                    self._program.setUniformValue("uTex", 0)
+                    self._program.setUniformValue("uTexelSize", 1.0 / max(self._frame_w, 1), 1.0 / max(self._frame_h, 1))
+                    self._program.setUniformValue("uFlip", float(u["flip_x"]), float(u["flip_y"]))
+                    self._program.setUniformValue("uRotation", float(u["rotation_rad"]))
+                    crop = u["crop"]
+                    self._program.setUniformValue("uCrop", float(crop[0]), float(crop[1]), float(crop[2]), float(crop[3]))
+                    self._program.setUniformValue("uScroll", float(u["scroll"][0]), float(u["scroll"][1]))
+                    self._program.setUniformValue("uGamma", float(u["gamma"]))
+                    self._program.setUniformValue("uContrast", float(u["contrast"]))
+                    self._program.setUniformValue("uBrightness", float(u["brightness"]))
+                    self._program.setUniformValue("uSaturation", float(u["saturation"]))
+                    self._program.setUniformValue("uHueShift", float(u["hue_rad"]))
+                    self._program.setUniformValue("uOpacity", float(u["opacity"]))
+                    cm = u["color_mult"]
+                    ca = u["color_add"]
+                    self._program.setUniformValue("uColorMult", float(cm[0]), float(cm[1]), float(cm[2]))
+                    self._program.setUniformValue("uColorAdd", float(ca[0]), float(ca[1]), float(ca[2]))
+                    self._program.setUniformValue("uChromaEnabled", int(u["chroma_on"]))
+                    cc = u["chroma_color"]
+                    self._program.setUniformValue("uChromaColor", float(cc[0]), float(cc[1]), float(cc[2]))
+                    self._program.setUniformValue("uChromaSim", float(u["chroma_sim"]))
+                    self._program.setUniformValue("uChromaSmooth", float(u["chroma_smooth"]))
+                    self._program.setUniformValue("uChromaSpill", float(u["chroma_spill"]))
+                    self._program.setUniformValue("uColorKeyEnabled", int(u["ckey_on"]))
+                    ck = u["ckey_color"]
+                    self._program.setUniformValue("uColorKeyColor", float(ck[0]), float(ck[1]), float(ck[2]))
+                    self._program.setUniformValue("uColorKeySim", float(u["ckey_sim"]))
+                    self._program.setUniformValue("uColorKeySmooth", float(u["ckey_smooth"]))
+                    self._program.setUniformValue("uLumaEnabled", int(u["luma_on"]))
+                    self._program.setUniformValue("uLumaMin", float(u["luma_min"]))
+                    self._program.setUniformValue("uLumaMinSmooth", float(u["luma_min_smooth"]))
+                    self._program.setUniformValue("uLumaMax", float(u["luma_max"]))
+                    self._program.setUniformValue("uLumaMaxSmooth", float(u["luma_max_smooth"]))
+                    self._program.setUniformValue("uSharpen", float(u["sharpen"]))
 
-                self._vbo.bind()
-                self._program.enableAttributeArray(0)
-                self._program.setAttributeBuffer(0, 0x1406, 0, 2, 16)  # GL_FLOAT
-                self._program.enableAttributeArray(1)
-                self._program.setAttributeBuffer(1, 0x1406, 8, 2, 16)
-                gl.glDrawArrays(0x0005, 0, 4)  # GL_TRIANGLE_STRIP
-                self._program.disableAttributeArray(0)
-                self._program.disableAttributeArray(1)
-                self._vbo.release()
-                self._texture.release()
-                self._program.release()
-                gl.glDisable(0x0BE2)
-            painter.endNativePainting()
-        else:
-            # Safe QPainter fallback (exact BGRA byte order via Format_ARGB32)
-            qimg = QImage(self._frame_bgra.data, self._frame_w, self._frame_h, self._frame_w * 4, QImage.Format_ARGB32)
+                    self._vbo.bind()
+                    self._program.enableAttributeArray(0)
+                    self._program.setAttributeBuffer(0, 0x1406, 0, 2, 16)
+                    self._program.enableAttributeArray(1)
+                    self._program.setAttributeBuffer(1, 0x1406, 8, 2, 16)
+                    gl.glDrawArrays(0x0005, 0, 4)
+                    self._program.disableAttributeArray(0)
+                    self._program.disableAttributeArray(1)
+                    self._vbo.release()
+                    self._texture.release()
+                    self._program.release()
+                    gl.glDisable(0x0BE2)
+                    gl_rendered = True
+                painter.endNativePainting()
+            except Exception as exc:
+                self._gl_ok = False
+                self.gl_error.emit(f"GL draw error (auto-switched to QPainter): {exc}")
+                try:
+                    painter.endNativePainting()
+                except Exception:
+                    pass
+
+        if not gl_rendered:
+            frame = np.ascontiguousarray(self._frame_bgra)
+            qimg = QImage(frame.data, self._frame_w, self._frame_h, self._frame_w * 4, QImage.Format_ARGB32)
             scaled = qimg.scaled(stage.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
             px = stage.x() + (stage.width() - scaled.width()) // 2
             py = stage.y() + (stage.height() - scaled.height()) // 2

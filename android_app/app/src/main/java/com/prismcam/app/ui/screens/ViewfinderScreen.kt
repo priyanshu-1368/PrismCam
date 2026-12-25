@@ -3,16 +3,24 @@ package com.prismcam.app.ui.screens
 import android.view.ViewGroup
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -57,6 +65,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -69,9 +78,12 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -92,6 +104,9 @@ import com.prismcam.app.ui.theme.GlassOverlay
 import com.prismcam.app.ui.theme.LocalPrismColors
 import com.prismcam.app.ui.theme.tabular
 import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.ln
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 @Composable
@@ -116,23 +131,41 @@ fun ViewfinderScreen(
     modifier: Modifier = Modifier
 ) {
     val palette = LocalPrismColors.current
+    val haptic = LocalHapticFeedback.current
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
     var controlsVisible by remember { mutableStateOf(telemetry.isTestCameraActive) }
     var evExpanded by remember { mutableStateOf(false) }
     var focusExpanded by remember { mutableStateOf(false) }
+    var zoomRulerVisible by remember { mutableStateOf(false) }
+    var zoomActivityTick by remember { mutableIntStateOf(0) }
+    var lastHapticStop by remember { mutableIntStateOf(-1) }
     var interactionTick by remember { mutableIntStateOf(0) }
     var focusReticle by remember { mutableStateOf(FocusReticleState()) }
-    var liveZoom by remember(config.zoomRatio) { mutableFloatStateOf(config.zoomRatio) }
+    var liveZoom by remember { mutableFloatStateOf(config.zoomRatio) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Auto-hide controls after 3.5s of inactivity
+    LaunchedEffect(config.zoomRatio) {
+        if (abs(config.zoomRatio - liveZoom) > 0.05f && !zoomRulerVisible) {
+            liveZoom = config.zoomRatio
+        }
+    }
+
+    // Auto-hide full HUD after 3.5s
     LaunchedEffect(controlsVisible, interactionTick, config.oledSaverEnabled) {
         if (controlsVisible && !config.oledSaverEnabled) {
             delay(3500L)
             controlsVisible = false
             evExpanded = false
             focusExpanded = false
+        }
+    }
+
+    // Realme-style auto-collapse zoom ruler 1.5s after last pinch/drag
+    LaunchedEffect(zoomRulerVisible, zoomActivityTick) {
+        if (zoomRulerVisible) {
+            delay(1500L)
+            zoomRulerVisible = false
         }
     }
 
@@ -162,27 +195,40 @@ fun ViewfinderScreen(
         interactionTick++
     }
 
+    fun applyZoom(nextRatio: Float, showRuler: Boolean = true) {
+        val clamped = nextRatio.coerceIn(telemetry.minZoomRatio, telemetry.maxZoomRatio)
+        val stopBucket = (clamped * 2f).roundToInt()
+        if (stopBucket != lastHapticStop && (abs(clamped - 0.6f) < 0.08f || abs(clamped - 1.0f) < 0.08f || abs(clamped - 2.0f) < 0.08f || abs(clamped - 5.0f) < 0.08f)) {
+            lastHapticStop = stopBucket
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+        }
+        liveZoom = clamped
+        onZoomChange(clamped)
+        if (showRuler) {
+            zoomRulerVisible = true
+            zoomActivityTick++
+        }
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Black)
             .onSizeChanged { containerSize = it }
     ) {
-        // 1. Stable CameraX Preview + Pinch-to-Zoom + Tap/Long-Press Focus
+        // 1. Unified CameraX Preview + Conflict-Free Multi-Touch Pinch-to-Zoom + Tap/Long-Press
         StableCameraPreview(
             mirrorEnabled = config.mirrorEnabled,
             pinchEnabled = config.pinchToZoomEnabled,
             minZoom = telemetry.minZoomRatio,
             maxZoom = telemetry.maxZoomRatio,
-            currentZoom = liveZoom,
+            getCurrentZoom = { liveZoom },
             onPreviewCreated = { pv ->
                 previewViewRef = pv
                 onAttachPreview(pv)
             },
             onPinchZoom = { newZoom ->
-                liveZoom = newZoom
-                onZoomChange(newZoom)
-                registerInteraction()
+                applyZoom(newZoom, showRuler = true)
             },
             onSingleTap = { offset ->
                 if (config.oledSaverEnabled) return@StableCameraPreview
@@ -231,7 +277,25 @@ fun ViewfinderScreen(
             FocusBracketReticle(color = if (focusReticle.locked) palette.accent else Color.White)
         }
 
-        // Tiny subtle 18% opacity live corner dot when HUD hidden
+        // Realme Camera-style floating live zoom readout & horizontal tick ruler (works even when HUD is hidden!)
+        AnimatedVisibility(
+            visible = zoomRulerVisible && !config.oledSaverEnabled,
+            enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.92f, animationSpec = spring(stiffness = Spring.StiffnessMedium)),
+            exit = fadeOut(tween(200)) + scaleOut(targetScale = 0.94f),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (controlsVisible) 156.dp else 44.dp)
+        ) {
+            RealmeZoomRuler(
+                zoomRatio = liveZoom,
+                minZoom = telemetry.minZoomRatio,
+                maxZoom = telemetry.maxZoomRatio,
+                onZoomDragged = { newZ -> applyZoom(newZ, showRuler = true) }
+            )
+        }
+
+        // Tiny subtle corner live dot when HUD hidden
         if (!controlsVisible && !config.oledSaverEnabled) {
             Box(
                 modifier = Modifier
@@ -239,7 +303,7 @@ fun ViewfinderScreen(
                     .statusBarsPadding()
                     .padding(top = 14.dp, end = 16.dp)
                     .size(8.dp)
-                    .alpha(0.2f)
+                    .alpha(0.22f)
                     .clip(CircleShape)
                     .background(if (telemetry.isStreaming) palette.liveRed else palette.accent)
             )
@@ -260,8 +324,7 @@ fun ViewfinderScreen(
                 focusExpanded = focusExpanded,
                 onBackToHub = onBackToHub,
                 onZoomPreset = { ratio ->
-                    liveZoom = ratio
-                    onZoomChange(ratio)
+                    applyZoom(ratio, showRuler = true)
                     registerInteraction()
                 },
                 onToggleTorch = { registerInteraction(); onToggleTorch() },
@@ -317,7 +380,7 @@ private fun StableCameraPreview(
     pinchEnabled: Boolean,
     minZoom: Float,
     maxZoom: Float,
-    currentZoom: Float,
+    getCurrentZoom: () -> Float,
     onPreviewCreated: (PreviewView) -> Unit,
     onPinchZoom: (Float) -> Unit,
     onSingleTap: (Offset) -> Unit,
@@ -339,23 +402,131 @@ private fun StableCameraPreview(
         update = { pv ->
             pv.scaleX = if (mirrorEnabled) -1f else 1f
         },
-        modifier = modifier
-            .pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = onSingleTap,
-                    onLongPress = onLongPress
-                )
-            }
-            .pointerInput(pinchEnabled, minZoom, maxZoom, currentZoom) {
-                if (!pinchEnabled) return@pointerInput
-                detectTransformGestures { _, _, zoomChange, _ ->
-                    if (zoomChange != 1f) {
-                        val next = (currentZoom * zoomChange).coerceIn(minZoom, maxZoom)
-                        onPinchZoom(next)
+        modifier = modifier.pointerInput(pinchEnabled, minZoom, maxZoom) {
+            // Unified gesture recognizer: multi-touch pinch NEVER triggers single-tap HUD toggle!
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val downPos = down.position
+                val downTime = System.currentTimeMillis()
+                var pinched = false
+                var movedFar = false
+                var longPressed = false
+
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val pressed = event.changes.filter { it.pressed }
+                    if (pressed.isEmpty()) break
+
+                    if (pressed.size >= 2 && pinchEnabled) {
+                        val zoomDelta = event.calculateZoom()
+                        if (abs(zoomDelta - 1f) > 0.005f) {
+                            pinched = true
+                            val next = (getCurrentZoom() * zoomDelta).coerceIn(minZoom, maxZoom)
+                            onPinchZoom(next)
+                            event.changes.forEach { if (it.positionChanged()) it.consume() }
+                        }
+                    } else if (!pinched && pressed.size == 1) {
+                        val p = pressed.first()
+                        if ((p.position - downPos).getDistance() > 24f) {
+                            movedFar = true
+                        } else if (!longPressed && !movedFar && (System.currentTimeMillis() - downTime) > 550L) {
+                            longPressed = true
+                            onLongPress(downPos)
+                        }
                     }
                 }
+
+                if (!pinched && !movedFar && !longPressed) {
+                    onSingleTap(downPos)
+                }
             }
+        }
     )
+}
+
+@Composable
+private fun RealmeZoomRuler(
+    zoomRatio: Float,
+    minZoom: Float,
+    maxZoom: Float,
+    onZoomDragged: (Float) -> Unit
+) {
+    val palette = LocalPrismColors.current
+    val safeMin = minZoom.coerceAtLeast(0.5f)
+    val safeMax = maxZoom.coerceAtLeast(safeMin + 0.5f)
+    val logRange = ln(safeMax / safeMin).coerceAtLeast(0.1f)
+    val norm = (ln(zoomRatio.coerceIn(safeMin, safeMax) / safeMin) / logRange).coerceIn(0f, 1f)
+
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        // Floating live zoom readout badge
+        Surface(
+            shape = CircleShape,
+            color = palette.accent,
+            shadowElevation = 6.dp
+        ) {
+            Text(
+                text = String.format("%.1fx", zoomRatio),
+                style = MaterialTheme.typography.labelLarge.tabular().copy(fontWeight = FontWeight.Bold),
+                color = palette.accentText,
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+            )
+        }
+
+        // Frosted-glass horizontal tick ruler
+        Box(
+            modifier = Modifier
+                .width(260.dp)
+                .height(44.dp)
+                .clip(RoundedCornerShape(22.dp))
+                .background(Color(0xC8121514))
+                .border(1.dp, GlassBorder, RoundedCornerShape(22.dp))
+                .pointerInput(safeMin, safeMax) {
+                    detectHorizontalDragGestures { change, dragAmount ->
+                        change.consume()
+                        val deltaNorm = -dragAmount / size.width.coerceAtLeast(1)
+                        val curNorm = (ln(zoomRatio.coerceIn(safeMin, safeMax) / safeMin) / logRange).coerceIn(0f, 1f)
+                        val nextNorm = (curNorm + deltaNorm * 0.9f).coerceIn(0f, 1f)
+                        val nextRatio = safeMin * (safeMax / safeMin).toDouble().pow(nextNorm.toDouble()).toFloat()
+                        onZoomDragged(nextRatio)
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 16.dp)) {
+                val centerX = size.width / 2f
+                val totalTicks = 40
+                val spacing = 14.dp.toPx()
+                val offsetPx = (norm * totalTicks) * spacing
+
+                for (i in 0..totalTicks) {
+                    val x = centerX + (i * spacing - offsetPx)
+                    if (x < 0f || x > size.width) continue
+                    val distRatio = (1f - (abs(x - centerX) / (size.width / 2f))).coerceIn(0f, 1f)
+                    val isMajor = i % 5 == 0
+                    val tickH = if (isMajor) 16.dp.toPx() else 9.dp.toPx()
+                    drawLine(
+                        color = Color.White.copy(alpha = (if (isMajor) 0.9f else 0.45f) * distRatio),
+                        start = Offset(x, (size.height - tickH) / 2f),
+                        end = Offset(x, (size.height + tickH) / 2f),
+                        strokeWidth = if (isMajor) 2.dp.toPx() else 1.2.dp.toPx(),
+                        cap = StrokeCap.Round
+                    )
+                }
+
+                // Glowing center needle
+                drawLine(
+                    color = palette.accent,
+                    start = Offset(centerX, 6.dp.toPx()),
+                    end = Offset(centerX, size.height - 6.dp.toPx()),
+                    strokeWidth = 3.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+        }
+    }
 }
 
 @Composable
@@ -467,7 +638,7 @@ private fun ViewfinderHudOverlay(
             }
         }
 
-        // Bottom Controls: Quick Zoom Pills + Expandable EV/Focus Panel + Uniform Scrollable Tool Pill
+        // Bottom Controls: Realme Lens Pills + Expandable EV/Focus + Scrollable Uniform Tool Pill (with Mirror!)
         Column(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
@@ -477,33 +648,44 @@ private fun ViewfinderHudOverlay(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            // Quick Zoom Pills (0.5x if supported, 1x, 2x)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(Color(0x99121514))
+                    .border(1.dp, GlassBorder, CircleShape)
+                    .padding(horizontal = 6.dp, vertical = 4.dp)
+            ) {
                 val presets = buildList {
-                    if (telemetry.minZoomRatio <= 0.65f) add(0.5f to "0.5x")
+                    if (telemetry.minZoomRatio <= 0.68f) add(0.6f to "0.6x")
                     add(1.0f to "1x")
                     if (telemetry.maxZoomRatio >= 2.0f) add(2.0f to "2x")
+                    if (telemetry.maxZoomRatio >= 5.0f) add(5.0f to "5x")
                 }
                 presets.forEach { (ratio, label) ->
-                    val active = kotlin.math.abs(liveZoom - ratio) < 0.15f
+                    val active = abs(liveZoom - ratio) < 0.22f
+                    val pillBg by animateColorAsState(if (active) palette.accent else Color.Transparent, label = "zBg")
+                    val pillFg by animateColorAsState(if (active) palette.accentText else palette.textPrimary, label = "zFg")
+                    val pillW by animateDpAsState(if (active) 48.dp else 40.dp, spring(stiffness = Spring.StiffnessMediumLow), label = "zW")
                     Box(
                         modifier = Modifier
+                            .width(pillW)
+                            .height(28.dp)
                             .clip(CircleShape)
-                            .background(if (active) palette.accent else Color(0xAA121514))
-                            .border(1.dp, if (active) palette.accent else GlassBorder, CircleShape)
-                            .clickable { onZoomPreset(ratio) }
-                            .padding(horizontal = 12.dp, vertical = 5.dp)
+                            .background(pillBg)
+                            .clickable { onZoomPreset(ratio) },
+                        contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = label,
-                            style = MaterialTheme.typography.labelMedium.tabular(),
-                            color = if (active) palette.accentText else palette.textPrimary
+                            text = if (active) String.format("%.1fx", liveZoom) else label,
+                            style = MaterialTheme.typography.labelSmall.tabular().copy(fontWeight = if (active) FontWeight.Bold else FontWeight.Medium),
+                            color = pillFg,
+                            maxLines = 1
                         )
                     }
                 }
             }
 
-            // Expandable EV Slider
             AnimatedVisibility(visible = evExpanded, enter = fadeIn(tween(150)), exit = fadeOut(tween(150))) {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -521,7 +703,6 @@ private fun ViewfinderHudOverlay(
                 }
             }
 
-            // Expandable Pro Manual Focus Panel
             AnimatedVisibility(visible = focusExpanded, enter = fadeIn(tween(150)), exit = fadeOut(tween(150))) {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -533,10 +714,7 @@ private fun ViewfinderHudOverlay(
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             FocusMode.entries.forEach { mode ->
                                 val enabled = mode != FocusMode.MANUAL || supportsManualFocus
                                 val selected = config.focusMode == mode
@@ -562,11 +740,8 @@ private fun ViewfinderHudOverlay(
 
                         if (config.focusMode == FocusMode.MANUAL && supportsManualFocus) {
                             val diopters = config.manualFocusNormalized * telemetry.minFocusDistance
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text("Infinity (∞)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text("Infinity", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                                 Text(
                                     text = "${String.format("%.2f", diopters)} D",
                                     style = MaterialTheme.typography.labelMedium.tabular(),
@@ -589,7 +764,6 @@ private fun ViewfinderHudOverlay(
                 }
             }
 
-            // Uniform 44dp Horizontally Scrollable Pill Bar (ZERO squished buttons on narrow screens!)
             Surface(
                 shape = CircleShape,
                 color = Color(0xCC121514),

@@ -3,6 +3,7 @@
 #include "prismcam_enums.h"
 #include "prismcam_defs.h"
 #include "media_type_utils.h"
+#include <mmsystem.h>
 #include <chrono>
 #include <cstring>
 #include <new>
@@ -582,14 +583,25 @@ void PrismCamOutputPin::StreamThreadProc() {
     if (pMemInput && pAlloc) {
         const int bpp = (bitCount == 24) ? 3 : 4;
         const long frameBytes = static_cast<long>(width * height * bpp);
-        const REFERENCE_TIME frameDurationRt = (fps == 60) ? 166666LL : (10000000LL / fps);
-        const auto frameInterval = std::chrono::microseconds(1000000 / fps);
+        const REFERENCE_TIME frameDurationRt = (fps == 60) ? 166667LL : (10000000LL / fps);
+        const auto frameInterval = (fps == 60)
+            ? std::chrono::microseconds(16667)
+            : std::chrono::microseconds(1000000 / fps);
         auto nextFrameTime = std::chrono::steady_clock::now();
         REFERENCE_TIME sampleStart = 0;
         bool firstFrame = true;
 
-        // Low-CPU high-resolution waitable timer (avoids spin-waiting inside OBS/Zoom/Discord)
-        HANDLE hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        // Ultra-low-CPU (<0.3%) high-resolution waitable timer + 1ms multimedia timer tick
+        timeBeginPeriod(1);
+#ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION
+#define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
+#endif
+        HANDLE hTimer = CreateWaitableTimerExW(
+            nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS
+        );
+        if (hTimer == nullptr) {
+            hTimer = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
 
         while (m_streaming.load(std::memory_order_acquire)) {
             IMediaSample* pSample = nullptr;
@@ -647,6 +659,7 @@ void PrismCamOutputPin::StreamThreadProc() {
         if (hTimer != nullptr) {
             CloseHandle(hTimer);
         }
+        timeEndPeriod(1);
     }
 
     if (pAlloc) pAlloc->Release();

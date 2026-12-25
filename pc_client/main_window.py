@@ -44,6 +44,7 @@ from config_manager import (
     load_config,
     make_default_source,
     make_default_transform,
+    recompute_effective_filter_state,
     save_config,
 )
 from controls_dock import DockClosedHintDialog, PrismCamControlsDock
@@ -57,6 +58,7 @@ from settings_dialog import (
 )
 from shm_writer import SharedMemoryWriter, generate_test_pattern_bgra
 from stream_worker import (
+    LatestFrameSlot,
     MjpegStreamWorker,
     fetch_phone_status,
     parse_host_port,
@@ -98,12 +100,14 @@ class PrismCamMainWindow(QMainWindow):
         super().__init__()
         self.cfg: dict[str, Any] = load_config()
         self.app_icon = load_prismcam_icon()
-        self.setWindowTitle("PrismCam Studio v3.0")
+        self.setWindowTitle("PrismCam Studio v3.1")
         self.setWindowIcon(self.app_icon)
         self.resize(1220, 760)
         self.setMinimumSize(880, 580)
 
         self.shm_writer = SharedMemoryWriter()
+        self._frame_slots: dict[str, LatestFrameSlot] = {}
+        self._last_rendered_seq: int = 0
         self._workers: dict[str, MjpegStreamWorker] = {}
         self._source_status: dict[str, str] = {s["id"]: "disconnected" for s in self.cfg["sources"]}
         self._source_battery: dict[str, int] = {}
@@ -157,6 +161,12 @@ class PrismCamMainWindow(QMainWindow):
         self._watchdog_timer = QTimer(self)
         self._watchdog_timer.timeout.connect(self._tick_watchdog_and_meters)
         self._watchdog_timer.start(100)
+
+        # Strict 60 Hz latest-frame pump (ZERO stacked Qt signal queues!)
+        self._frame_pump_timer = QTimer(self)
+        self._frame_pump_timer.setTimerType(Qt.PreciseTimer)
+        self._frame_pump_timer.timeout.connect(self._pump_latest_frame)
+        self._frame_pump_timer.start(16)
 
         self._telemetry_timer = QTimer(self)
         self._telemetry_timer.timeout.connect(self._tick_telemetry)
@@ -247,6 +257,7 @@ class PrismCamMainWindow(QMainWindow):
         self.preview_canvas.set_preview_enabled(bool(self.cfg["general"].get("preview_enabled", True)))
         self.preview_canvas.context_action.connect(self._handle_context_action)
         self.preview_canvas.transform_dragged.connect(self._on_canvas_transform_dragged)
+        self.preview_canvas.gl_error.connect(lambda msg: self._on_worker_log("gl", msg))
         top_layout.addWidget(self.preview_canvas, 1)
 
         # Action toolbar (SVG icons, zero emojis)
@@ -678,13 +689,18 @@ class PrismCamMainWindow(QMainWindow):
         self._active_props_dlg = dlg
         try:
             if dlg.exec() == SourcePropertiesDialog.Accepted:
+                prev_ep = (src.get("mode"), src.get("ip"), src.get("port"), src.get("video_format"), src.get("resolution"))
                 updated = dlg.get_updated_source()
                 src.update(updated)
                 save_config(self.cfg)
                 self._reload_source_lists()
-                worker = self._workers.get(sid)
-                if worker is not None:
-                    worker.update_config(src)
+                new_ep = (src.get("mode"), src.get("ip"), src.get("port"), src.get("video_format"), src.get("resolution"))
+                if sid in self._workers:
+                    if new_ep != prev_ep:
+                        # Cleanly kill old socket/worker and reconnect to exact new endpoint
+                        self._start_stream(sid)
+                    else:
+                        self._workers[sid].update_config(src)
                 self._update_toolbar_state()
         finally:
             self._active_props_dlg = None
@@ -710,6 +726,7 @@ class PrismCamMainWindow(QMainWindow):
             return
         src["av_filters"] = av_filters
         src["effect_filters"] = fx_filters
+        recompute_effective_filter_state(src)
         save_config(self.cfg)
         self.preview_canvas.set_source(src)
         self.preview_canvas.update()
@@ -856,14 +873,17 @@ class PrismCamMainWindow(QMainWindow):
         self._stop_stream(sid)
         self._source_status[sid] = "reconnecting"
         self.sources_panel.update_status(sid, "reconnecting")
+        slot = self._frame_slots.setdefault(sid, LatestFrameSlot())
+        slot.clear()
+        self._last_rendered_seq = 0
 
         worker = MjpegStreamWorker(
             source_id=sid,
             source_config=src,
+            frame_slot=slot,
             preferred_codec=str(src.get("video_format") or self.cfg["video"].get("codec", "H264")),
             bind_ip=str(self.cfg["advanced"].get("bind_ip", "Default")),
         )
-        worker.frame_ready.connect(self._on_frame_ready)
         worker.status_changed.connect(self._on_worker_status)
         worker.phone_meta.connect(self._on_phone_meta)
         worker.log_message.connect(self._on_worker_log)
@@ -879,6 +899,9 @@ class PrismCamMainWindow(QMainWindow):
         if worker is not None:
             worker.request_stop()
             worker.wait(1500)
+        slot = self._frame_slots.get(sid)
+        if slot is not None:
+            slot.clear()
         self._source_status[sid] = "disconnected"
         self._last_frame_time.pop(sid, None)
         self.sources_panel.update_status(sid, "disconnected")
@@ -890,11 +913,17 @@ class PrismCamMainWindow(QMainWindow):
                 self.shm_writer.set_standby()
         self._update_toolbar_state()
 
-    def _on_frame_ready(self, sid: str, frame_bgra: object, w: int, h: int, fps: float, _mbps: float) -> None:
-        if sid != self._selected_source_id() or not isinstance(frame_bgra, np.ndarray):
+    def _pump_latest_frame(self) -> None:
+        sid = self._selected_source_id()
+        slot = self._frame_slots.get(sid)
+        if slot is None:
             return
+        seq, frame_bgra, w, h, fps, ts = slot.snapshot()
+        if frame_bgra is None or seq == self._last_rendered_seq:
+            return
+        self._last_rendered_seq = seq
         self._phone_frames_decoded += 1
-        self._last_frame_time[sid] = time.monotonic()
+        self._last_frame_time[sid] = ts
         self._last_frame_bgra = frame_bgra
         self._last_resolution = f"{w}x{h}"
         self._rendered_fps = fps
@@ -912,7 +941,14 @@ class PrismCamMainWindow(QMainWindow):
                 flip_v=bool(tr.get("flip_v", False)),
             )
 
-        if src and src.get("visible", True) and self.cfg["general"].get("preview_enabled", True):
+        # Skip GPU preview upload completely when hidden/minimized or Preview Off (Low CPU)
+        if (
+            src
+            and src.get("visible", True)
+            and self.cfg["general"].get("preview_enabled", True)
+            and self.isVisible()
+            and not self.isMinimized()
+        ):
             self.preview_canvas.set_source(src)
             self.preview_canvas.set_frame_bgra(frame_bgra)
         if self._projector and self._projector.isVisible():
@@ -1094,9 +1130,9 @@ class PrismCamMainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About PrismCam Studio",
-            "<b>PrismCam Studio v3.0</b><br>"
-            "Hardware-accelerated GPU virtual webcam suite.<br>"
-            "D3D11VA/DXVA2 H.264 • OpenGL GLSL Shaders • BGRA32 Shared Memory v2<br>"
+            "<b>PrismCam Studio v3.1</b><br>"
+            "Zero-latency (&lt;100ms) GPU virtual webcam suite.<br>"
+            "Raw TCP_NODELAY H.264 • OpenGL GLSL + Auto Fallback • BGRA32 Shared Memory v2<br>"
             "Zero OpenCV • Zero Pillow • Zero Watermarks.",
         )
 
@@ -1175,6 +1211,7 @@ class PrismCamMainWindow(QMainWindow):
         QApplication.quit()
 
     def _cleanup_all(self) -> None:
+        self._frame_pump_timer.stop()
         self._test_pattern_timer.stop()
         self._watchdog_timer.stop()
         self._telemetry_timer.stop()

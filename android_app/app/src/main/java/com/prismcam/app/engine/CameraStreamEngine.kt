@@ -579,8 +579,10 @@ class CameraStreamEngine(
             val ranges = Camera2CameraInfo.from(info).getCameraCharacteristic(
                 CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
             ) ?: return null
+            // Strictly prefer exact fixed range (e.g. [60, 60]), then highest range ending in 60 (e.g. [30, 60])
             ranges.firstOrNull { it.lower == desiredFps && it.upper == desiredFps }
-                ?: ranges.filter { it.upper >= desiredFps }.maxByOrNull { it.lower }
+                ?: ranges.filter { it.upper == desiredFps }.maxByOrNull { it.lower }
+                ?: ranges.filter { it.upper >= desiredFps }.maxByOrNull { it.upper * 100 + it.lower }
                 ?: ranges.filter { it.upper >= 30 }.maxByOrNull { it.lower }
                 ?: ranges.maxByOrNull { it.upper }
         } catch (_: Exception) {

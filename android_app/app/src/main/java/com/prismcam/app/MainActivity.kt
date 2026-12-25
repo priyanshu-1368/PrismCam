@@ -277,6 +277,7 @@ private fun PrismCamRoot(
                         config = config,
                         telemetry = telemetry,
                         onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
+                        onPortChanged = { newPort -> service?.updatePort(newPort) ?: false },
                         onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
                         onRefreshIp = { service?.refreshNetworkIp() },
                         onTestCamera = {

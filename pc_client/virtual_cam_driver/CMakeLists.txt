@@ -50,6 +50,7 @@ target_link_libraries(${DRIVER_OUTPUT_NAME} PRIVATE
     oleaut32
     advapi32
     user32
+    winmm
 )
 
 set_target_properties(${DRIVER_OUTPUT_NAME} PROPERTIES

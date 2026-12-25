@@ -70,20 +70,7 @@ class PrismCamService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
 
-        httpServer = MjpegHttpServer(
-            port = _config.value.port,
-            onClientCountChanged = { total, h264, mjpeg ->
-                lifecycleScope.launch(Dispatchers.Main) {
-                    handleClientCountChanged(total, h264, mjpeg)
-                }
-            },
-            onRemoteControl = { action, value ->
-                handleRemoteControl(action, value)
-            },
-            onH264ClientJoined = {
-                cameraEngine.requestKeyFrame()
-            }
-        )
+        httpServer = createHttpServer(_config.value.port)
         audioMonitor = AudioLevelMonitor(this).apply { setMuted(true) }
         cameraEngine = CameraStreamEngine(
             context = this,
@@ -190,8 +177,26 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    private fun observeTelemetryStreams() {
-        lifecycleScope.launch {
+    private fun createHttpServer(port: Int): MjpegHttpServer = MjpegHttpServer(
+        port = port,
+        onClientCountChanged = { total, h264, mjpeg ->
+            lifecycleScope.launch(Dispatchers.Main) {
+                handleClientCountChanged(total, h264, mjpeg)
+            }
+        },
+        onRemoteControl = { action, value ->
+            handleRemoteControl(action, value)
+        },
+        onH264ClientJoined = {
+            cameraEngine.requestKeyFrame()
+        }
+    )
+
+    private var serverMetricsJob: kotlinx.coroutines.Job? = null
+
+    private fun observeServerMetrics() {
+        serverMetricsJob?.cancel()
+        serverMetricsJob = lifecycleScope.launch {
             httpServer.metrics.collectLatest { m ->
                 _telemetry.update { current ->
                     val live = m.connectedClients > 0
@@ -214,6 +219,27 @@ class PrismCamService : LifecycleService() {
                 }
             }
         }
+    }
+
+    fun updatePort(newPort: Int): Boolean {
+        val valid = newPort in 1024..65535
+        if (!valid) return false
+        if (newPort == _config.value.port && httpServer.metrics.value.isRunning) return true
+        _config.update { it.copy(port = newPort) }
+        try {
+            httpServer.release()
+        } catch (_: Exception) {
+        }
+        httpServer = createHttpServer(newPort)
+        syncServerMeta(streamingOverride = false)
+        observeServerMetrics()
+        httpServer.start()
+        _telemetry.update { it.copy(isServerRunning = true, connectedClients = 0, isStreaming = false) }
+        return true
+    }
+
+    private fun observeTelemetryStreams() {
+        observeServerMetrics()
 
         lifecycleScope.launch {
             audioMonitor.state.collectLatest { audio ->
@@ -539,7 +565,7 @@ class PrismCamService : LifecycleService() {
         val path = if (cfg.codec.wireName == "H264") "/h264" else "/video"
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("PrismCam v3.0 • Live (${cfg.codec.wireName})")
+            .setContentTitle("PrismCam v3.1 • Live (${cfg.codec.wireName})")
             .setContentText("http://$ip:${cfg.port}$path")
             .setColor(cfg.theme.accentHex.toInt())
             .setOngoing(true)

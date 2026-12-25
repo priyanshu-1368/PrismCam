@@ -45,7 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from config_manager import make_default_filter
+from config_manager import make_default_filter, recompute_effective_filter_state
 from gpu_canvas import GpuPreviewCanvas
 from icon_loader import load_svg_icon
 
@@ -384,6 +384,7 @@ class FiltersDialog(QDialog):
             self._rebuild_params()
 
     def _emit_update(self) -> None:
+        recompute_effective_filter_state(self._source)
         self.preview.set_source(self._source)
         self.preview.update()
         self.filters_updated.emit(

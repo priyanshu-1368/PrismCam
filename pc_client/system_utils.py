@@ -19,7 +19,7 @@ import sys
 from pathlib import Path
 from typing import Optional
 
-from config_manager import get_app_base_dir
+from paths import get_install_dir
 
 IS_WINDOWS = sys.platform == "win32"
 CREATE_NO_WINDOW = 0x08000000 if IS_WINDOWS else 0
@@ -49,9 +49,9 @@ def set_windows_app_id() -> None:
 
 
 def resolve_asset_path(filename: str) -> Optional[Path]:
-    """Resolves asset path beside EXE, inside PyInstaller _MEIPASS, or in source tree."""
+    """Resolves read-only bundled asset path from install dir, _MEIPASS, or source tree."""
     candidates: list[Path] = [
-        get_app_base_dir() / "assets" / filename,
+        get_install_dir() / "assets" / filename,
     ]
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", None)
@@ -136,8 +136,8 @@ def get_driver_arch_status() -> dict[str, bool]:
 
 def find_driver_installer(name: str = "Install_Driver.bat") -> Optional[Path]:
     candidates = [
-        get_app_base_dir() / name,
-        get_app_base_dir() / "scripts" / name,
+        get_install_dir() / name,
+        get_install_dir() / "scripts" / name,
         Path(__file__).resolve().parent / name,
         Path(__file__).resolve().parent / "scripts" / name,
     ]
@@ -162,7 +162,7 @@ def launch_driver_installer(name: str = "Install_Driver.bat") -> tuple[bool, str
 
 def resolve_adb_path() -> Optional[str]:
     candidates: list[Path] = [
-        get_app_base_dir() / "adb_bin" / "adb.exe",
+        get_install_dir() / "adb_bin" / "adb.exe",
     ]
     if getattr(sys, "frozen", False):
         meipass = getattr(sys, "_MEIPASS", None)

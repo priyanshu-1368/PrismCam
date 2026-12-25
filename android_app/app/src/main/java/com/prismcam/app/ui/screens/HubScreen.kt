@@ -3,7 +3,13 @@ package com.prismcam.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.animation.animateColorAsState
+import android.widget.Toast
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Save
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
@@ -55,6 +61,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
@@ -80,6 +87,7 @@ fun HubScreen(
     config: StreamConfig,
     telemetry: StreamTelemetry,
     onConnectionModeChanged: (ConnectionMode) -> Unit,
+    onPortChanged: (Int) -> Boolean,
     onToggleMicMute: () -> Unit,
     onRefreshIp: () -> Unit,
     onTestCamera: () -> Unit,
@@ -96,6 +104,8 @@ fun HubScreen(
 
     var copied by remember { mutableStateOf(false) }
     var copiedAdb by remember { mutableStateOf(false) }
+    var editingPort by remember { mutableStateOf(false) }
+    var portDraft by remember(config.port) { mutableStateOf(config.port.toString()) }
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -128,7 +138,7 @@ fun HubScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = "PrismCam Hub", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                Text(text = "v3.0 • Swipe left for Settings", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                Text(text = "v3.1 • Swipe left for Settings", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
             }
             Box(
                 modifier = Modifier
@@ -252,51 +262,115 @@ fun HubScreen(
                     }
                 }
 
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = if (config.connectionMode == ConnectionMode.WIFI_LAN) {
-                            "Wi-Fi capped at 1080p60 for low delay. Switch to USB for 1440p / 4K60."
-                        } else {
-                            "USB wired unlocks full 1440p & 4K60 hardware streaming."
-                        },
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.textSecondary
-                    )
-
-                    Box(
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    // Clean Wi-Fi IP field (NO raw http:// URL on card!)
+                    Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(14.dp))
-                            .background(palette.bg)
-                            .border(1.dp, palette.border, RoundedCornerShape(14.dp))
-                            .clickable {
-                                copyToClipboard(context, "PrismCam URL", streamUrl)
-                                copied = true
-                            }
-                            .padding(horizontal = 12.dp, vertical = 10.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.bg.copy(alpha = 0.72f))
+                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                            .padding(horizontal = 12.dp, vertical = 7.dp)
                     ) {
                         Text(
-                            text = streamUrl,
-                            style = MaterialTheme.typography.bodySmall.tabular().copy(
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            ),
+                            text = if (config.connectionMode == ConnectionMode.WIFI_LAN) "Wi-Fi IP" else "USB Host",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = palette.textSecondary
+                        )
+                        Text(
+                            text = if (config.connectionMode == ConnectionMode.WIFI_LAN) telemetry.localIp else "127.0.0.1",
+                            style = MaterialTheme.typography.titleSmall.tabular().copy(fontWeight = FontWeight.Bold),
                             color = palette.accent,
-                            maxLines = 2,
+                            maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+
+                    // Editable Port field with inline Edit / Save
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.bg.copy(alpha = 0.72f))
+                            .border(1.dp, if (editingPort) palette.accent else palette.border, RoundedCornerShape(12.dp))
+                            .padding(start = 12.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Port",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = palette.textSecondary
+                            )
+                            if (editingPort) {
+                                BasicTextField(
+                                    value = portDraft,
+                                    onValueChange = { raw ->
+                                        portDraft = raw.filter { it.isDigit() }.take(5)
+                                    },
+                                    singleLine = true,
+                                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                                    textStyle = MaterialTheme.typography.titleSmall.tabular().copy(
+                                        color = palette.textPrimary,
+                                        fontWeight = FontWeight.Bold
+                                    ),
+                                    cursorBrush = SolidColor(palette.accent)
+                                )
+                            } else {
+                                Text(
+                                    text = "${config.port}",
+                                    style = MaterialTheme.typography.titleSmall.tabular().copy(fontWeight = FontWeight.Bold),
+                                    color = palette.textPrimary,
+                                    maxLines = 1
+                                )
+                            }
+                        }
+
+                        Box(
+                            modifier = Modifier
+                                .size(30.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(if (editingPort) palette.accent else Color(0xFF232826))
+                                .clickable {
+                                    if (editingPort) {
+                                        val parsed = portDraft.toIntOrNull()
+                                        if (parsed != null && parsed in 1024..65535) {
+                                            val ok = onPortChanged(parsed)
+                                            if (ok) {
+                                                editingPort = false
+                                                Toast.makeText(context, "Listening on port $parsed", Toast.LENGTH_SHORT).show()
+                                            }
+                                        } else {
+                                            Toast.makeText(context, "Port must be 1024–65535", Toast.LENGTH_SHORT).show()
+                                        }
+                                    } else {
+                                        portDraft = config.port.toString()
+                                        editingPort = true
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (editingPort) Icons.Rounded.Save else Icons.Rounded.Edit,
+                                contentDescription = if (editingPort) "Save Port" else "Edit Port",
+                                tint = if (editingPort) palette.accentText else palette.textPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
                     }
 
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(38.dp)
+                            .height(36.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(if (copied) palette.accent else Color(0xFF232826))
                             .border(1.dp, if (copied) palette.accent else palette.border, RoundedCornerShape(12.dp))
                             .clickable {
                                 copyToClipboard(context, "PrismCam URL", streamUrl)
                                 copied = true
+                                Toast.makeText(context, "Stream URL copied", Toast.LENGTH_SHORT).show()
                             },
                         horizontalArrangement = Arrangement.Center,
                         verticalAlignment = Alignment.CenterVertically
@@ -305,7 +379,7 @@ fun HubScreen(
                             imageVector = if (copied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                             contentDescription = "Copy URL",
                             tint = if (copied) palette.accentText else palette.textPrimary,
-                            modifier = Modifier.size(16.dp)
+                            modifier = Modifier.size(15.dp)
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(

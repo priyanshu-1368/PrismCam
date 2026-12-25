@@ -118,8 +118,8 @@ enum class StreamResolution(
 ) {
     HD_720("720p", 1280, 720, 88, false, 6_000_000),
     FHD_1080("1080p", 1920, 1080, 88, false, 12_000_000),
-    QHD_1440("1440p", 2560, 1440, 88, true, 22_000_000),
-    UHD_4K("4K", 3840, 2160, 88, true, 32_000_000);
+    QHD_1440("1440p", 2560, 1440, 88, true, 20_000_000),
+    UHD_4K("4K", 3840, 2160, 88, true, 28_000_000);
 
     fun toLandscapeSize(): Size = Size(width, height)
 }
