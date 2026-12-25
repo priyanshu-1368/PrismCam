@@ -13,3 +13,10 @@ venv/
 captures/
 *.jks
 *.keystore
+
+# PC Client & Driver Build Artifacts
+pc_client/adb_bin/
+build/
+dist/
+release_bundle/
+*.spec
