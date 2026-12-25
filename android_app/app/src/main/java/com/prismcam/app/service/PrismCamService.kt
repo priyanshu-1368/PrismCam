@@ -49,7 +49,6 @@ class PrismCamService : LifecycleService() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    private var isCameraBound = false
 
     private val _config = MutableStateFlow(StreamConfig())
     val config: StateFlow<StreamConfig> = _config.asStateFlow()
@@ -155,23 +154,62 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    fun ensureCameraBound(previewView: PreviewView?) {
+    fun ensureCameraBound(previewView: PreviewView?, forceRebind: Boolean = false) {
         val hasCamera = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.CAMERA
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasCamera) return
 
-        cameraEngine.attachPreviewView(previewView)
-        if (!isCameraBound) {
-            isCameraBound = true
-            cameraEngine.bind(this, _config.value)
+        if (previewView != null) {
+            cameraEngine.attachPreviewView(previewView, forceRefreshSurface = false)
+        }
+        if (forceRebind || !cameraEngine.isBound()) {
+            cameraEngine.bind(this, _config.value, forceRebind = forceRebind)
             audioMonitor.start()
         }
     }
 
-    fun attachPreviewView(previewView: PreviewView?) {
-        cameraEngine.attachPreviewView(previewView)
+    fun attachPreviewView(previewView: PreviewView?, forceRefreshSurface: Boolean = false) {
+        cameraEngine.attachPreviewView(previewView, forceRefreshSurface = forceRefreshSurface)
+    }
+
+    fun detachPreviewView(previewView: PreviewView) {
+        cameraEngine.detachPreviewView(previewView)
+    }
+
+    fun onUiResume(previewView: PreviewView?) {
+        val hasCamera = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasCamera) return
+
+        if (previewView != null) {
+            cameraEngine.attachPreviewView(previewView, forceRefreshSurface = true)
+        }
+        if (!cameraEngine.isBound()) {
+            // Rebind cleanly after returning from background or if hardware session errored
+            cameraEngine.bind(this, _config.value, forceRebind = true)
+        } else {
+            cameraEngine.refreshPreviewSurface()
+        }
+        audioMonitor.start()
+        audioMonitor.setMuted(_config.value.micMuted)
+    }
+
+    fun onUiPause() {
+        // Keep camera alive only while actively streaming in ForegroundService mode
+        if (!_telemetry.value.isStreaming) {
+            audioMonitor.stop()
+        }
+    }
+
+    fun onUiStop() {
+        if (!_telemetry.value.isStreaming) {
+            cameraEngine.unbind()
+            audioMonitor.stop()
+        }
     }
 
     fun toggleStreaming() {
@@ -193,9 +231,8 @@ class PrismCamService : LifecycleService() {
         acquireLocks()
         httpServer.start()
         cameraEngine.setStreamingEnabled(true)
-        if (!isCameraBound) {
-            isCameraBound = true
-            cameraEngine.bind(this, _config.value)
+        if (!cameraEngine.isBound()) {
+            cameraEngine.bind(this, _config.value, forceRebind = true)
         }
         audioMonitor.start()
         audioMonitor.setMuted(_config.value.micMuted)
@@ -231,8 +268,16 @@ class PrismCamService : LifecycleService() {
             targetFps = updated.targetFps,
             isStreaming = _telemetry.value.isStreaming
         )
-        if (isCameraBound) {
+        if (cameraEngine.isBound()) {
             cameraEngine.updateLiveConfig(updated)
+        } else {
+            val hasCamera = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.CAMERA
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasCamera) {
+                cameraEngine.bind(this, updated, forceRebind = true)
+            }
         }
     }
 

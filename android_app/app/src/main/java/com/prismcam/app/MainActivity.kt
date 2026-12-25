@@ -15,6 +15,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
@@ -139,6 +140,7 @@ private fun PrismCamRoot(
     val context = androidx.compose.ui.platform.LocalContext.current
     var selectedTab by remember { mutableStateOf(AppTab.CAMERA) }
     var showProSheet by remember { mutableStateOf(false) }
+    var activePreviewView by remember { mutableStateOf<PreviewView?>(null) }
 
     val requiredPermissions = remember {
         buildList {
@@ -182,6 +184,15 @@ private fun PrismCamRoot(
     val config by configFlow.collectAsState()
     val telemetry by telemetryFlow.collectAsState()
 
+    // Ensure camera binds the instant service connects or camera permission is granted
+    LaunchedEffect(service, hasCameraPermission, activePreviewView) {
+        val svc = service ?: return@LaunchedEffect
+        if (!hasCameraPermission) return@LaunchedEffect
+        activePreviewView?.let { pv ->
+            svc.ensureCameraBound(pv)
+        }
+    }
+
     LaunchedEffect(telemetry.isStreaming, config.oledSaverEnabled) {
         onKeepScreenAwake(telemetry.isStreaming || config.oledSaverEnabled)
     }
@@ -213,12 +224,23 @@ private fun PrismCamRoot(
                         config = config,
                         telemetry = telemetry,
                         onAttachPreview = { pv ->
-                            if (pv != null) {
-                                service?.ensureCameraBound(pv)
-                            } else {
-                                service?.attachPreviewView(null)
-                            }
+                            activePreviewView = pv
+                            service?.ensureCameraBound(pv)
                         },
+                        onDetachPreview = { pv ->
+                            if (activePreviewView === pv) {
+                                activePreviewView = null
+                            }
+                            service?.detachPreviewView(pv)
+                        },
+                        onLifecycleResume = { pv ->
+                            if (pv != null) {
+                                activePreviewView = pv
+                            }
+                            service?.onUiResume(pv ?: activePreviewView)
+                        },
+                        onLifecyclePause = { service?.onUiPause() },
+                        onLifecycleStop = { service?.onUiStop() },
                         onTapToFocus = { x, y -> service?.tapToFocus(x, y) },
                         onToggleStream = { service?.toggleStreaming() },
                         onToggleTorch = {
@@ -228,7 +250,8 @@ private fun PrismCamRoot(
                             service?.updateConfig {
                                 it.copy(
                                     useFrontCamera = !it.useFrontCamera,
-                                    torchEnabled = false
+                                    torchEnabled = false,
+                                    focusLocked = false
                                 )
                             }
                         },
@@ -254,11 +277,20 @@ private fun PrismCamRoot(
                         config = config,
                         telemetry = telemetry,
                         onAttachPreview = { pv ->
-                            if (pv != null) {
-                                service?.ensureCameraBound(pv)
-                            } else {
-                                service?.attachPreviewView(null)
+                            activePreviewView = pv
+                            service?.ensureCameraBound(pv)
+                        },
+                        onDetachPreview = { pv ->
+                            if (activePreviewView === pv) {
+                                activePreviewView = null
                             }
+                            service?.detachPreviewView(pv)
+                        },
+                        onLifecycleResume = { pv ->
+                            if (pv != null) {
+                                activePreviewView = pv
+                            }
+                            service?.onUiResume(pv ?: activePreviewView)
                         },
                         onConnectionModeChanged = { mode ->
                             service?.updateConfig { it.copy(connectionMode = mode) }

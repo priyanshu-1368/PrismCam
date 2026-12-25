@@ -64,6 +64,9 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -92,7 +95,9 @@ import kotlinx.coroutines.delay
 fun HubScreen(
     config: StreamConfig,
     telemetry: StreamTelemetry,
-    onAttachPreview: (PreviewView?) -> Unit,
+    onAttachPreview: (PreviewView) -> Unit,
+    onDetachPreview: (PreviewView) -> Unit,
+    onLifecycleResume: (PreviewView?) -> Unit,
     onConnectionModeChanged: (ConnectionMode) -> Unit,
     onToggleMicMute: () -> Unit,
     onRefreshIp: () -> Unit,
@@ -109,6 +114,8 @@ fun HubScreen(
 
     var copied by remember { mutableStateOf(false) }
     var copiedAdb by remember { mutableStateOf(false) }
+    var hubPreviewRef by remember { mutableStateOf<PreviewView?>(null) }
+    val lifecycleOwner = LocalLifecycleOwner.current
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -123,9 +130,16 @@ fun HubScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                onLifecycleResume(hubPreviewRef)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            onAttachPreview(null)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            hubPreviewRef?.let { onDetachPreview(it) }
         }
     }
 
@@ -195,11 +209,16 @@ fun HubScreen(
                         )
                         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                         scaleType = PreviewView.ScaleType.FILL_CENTER
+                        hubPreviewRef = this
                         onAttachPreview(this)
                     }
                 },
                 update = { pv ->
                     pv.scaleX = if (config.mirrorEnabled) -1f else 1f
+                    if (hubPreviewRef !== pv) {
+                        hubPreviewRef = pv
+                        onAttachPreview(pv)
+                    }
                 },
                 modifier = Modifier.fillMaxSize()
             )

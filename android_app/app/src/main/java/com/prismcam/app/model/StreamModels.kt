@@ -20,9 +20,9 @@ enum class StreamResolution(
     val height: Int,
     val defaultQuality: Int
 ) {
-    SD_480("480p", 854, 480, 72),
+    SD_480("480p", 854, 480, 75),
     HD_720("720p", 1280, 720, 76),
-    FHD_1080("1080p", 1920, 1080, 80);
+    FHD_1080("1080p", 1920, 1080, 78);
 
     fun toLandscapeSize(): Size = Size(width, height)
 }

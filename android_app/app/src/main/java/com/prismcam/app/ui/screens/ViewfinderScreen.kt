@@ -73,6 +73,9 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
@@ -99,7 +102,11 @@ import kotlin.math.roundToInt
 fun ViewfinderScreen(
     config: StreamConfig,
     telemetry: StreamTelemetry,
-    onAttachPreview: (PreviewView?) -> Unit,
+    onAttachPreview: (PreviewView) -> Unit,
+    onDetachPreview: (PreviewView) -> Unit,
+    onLifecycleResume: (PreviewView?) -> Unit,
+    onLifecyclePause: () -> Unit,
+    onLifecycleStop: () -> Unit,
     onTapToFocus: (Float, Float) -> Unit,
     onToggleStream: () -> Unit,
     onToggleTorch: () -> Unit,
@@ -116,6 +123,8 @@ fun ViewfinderScreen(
     var focusReticle by remember { mutableStateOf(FocusReticleState()) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
 
+    val lifecycleOwner = LocalLifecycleOwner.current
+
     // Auto-hide tap-to-focus reticle after 1.6s
     LaunchedEffect(focusReticle.timestamp) {
         if (focusReticle.visible) {
@@ -124,9 +133,20 @@ fun ViewfinderScreen(
         }
     }
 
-    DisposableEffect(Unit) {
+    // Properly handle ON_RESUME, ON_PAUSE, ON_STOP so PreviewView never goes black
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_RESUME -> onLifecycleResume(previewViewRef)
+                Lifecycle.Event.ON_PAUSE -> onLifecyclePause()
+                Lifecycle.Event.ON_STOP -> onLifecycleStop()
+                else -> Unit
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
-            onAttachPreview(null)
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            previewViewRef?.let { onDetachPreview(it) }
         }
     }
 
