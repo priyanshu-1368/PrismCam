@@ -482,4 +482,19 @@ def build_stylesheet(theme_name: str) -> str:
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
             height: 0px;
         }}
+        QDockWidget {{
+            color: {t["text"]};
+            font-weight: 600;
+            titlebar-close-icon: none;
+        }}
+        QDockWidget::title {{
+            background-color: {t["chrome"]};
+            border-bottom: 1px solid {t["border"]};
+            padding: 6px 8px;
+        }}
+        QFrame#RemoteCard {{
+            background-color: {t["panel"]};
+            border: 1px solid {t["border"]};
+            border-radius: 6px;
+        }}
     """

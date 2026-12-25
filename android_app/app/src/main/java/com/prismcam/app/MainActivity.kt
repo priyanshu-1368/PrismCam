@@ -1,6 +1,7 @@
 package com.prismcam.app
 
 import android.Manifest
+import android.app.Activity
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
@@ -11,18 +12,20 @@ import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -36,6 +39,8 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Videocam
@@ -47,12 +52,15 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
@@ -62,6 +70,7 @@ import com.prismcam.app.model.AppTab
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.service.PrismCamService
+import com.prismcam.app.ui.components.AmbientGlassBackdrop
 import com.prismcam.app.ui.components.BentoCard
 import com.prismcam.app.ui.components.FloatingNavDock
 import com.prismcam.app.ui.screens.HubScreen
@@ -70,6 +79,7 @@ import com.prismcam.app.ui.screens.ViewfinderScreen
 import com.prismcam.app.ui.theme.LocalPrismColors
 import com.prismcam.app.ui.theme.PrismCamTheme
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -130,26 +140,28 @@ class MainActivity : ComponentActivity() {
 
     override fun onDestroy() {
         if (isBound) {
-            try {
-                unbindService(serviceConnection)
-            } catch (_: Exception) {
-            }
+            try { unbindService(serviceConnection) } catch (_: Exception) {}
             isBound = false
         }
         super.onDestroy()
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PrismCamRoot(
     service: PrismCamService?,
     onKeepScreenAwake: (Boolean) -> Unit
 ) {
     val palette = LocalPrismColors.current
-    val context = androidx.compose.ui.platform.LocalContext.current
-    var selectedTab by remember { mutableStateOf(AppTab.HUB) }
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
+    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+    var showViewfinder by remember { mutableStateOf(false) }
     var activePreviewView by remember { mutableStateOf<PreviewView?>(null) }
     var previousStreamingState by remember { mutableStateOf(false) }
+    var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
     val requiredPermissions = remember {
         buildList {
@@ -187,19 +199,55 @@ private fun PrismCamRoot(
     val config by configFlow.collectAsState()
     val telemetry by telemetryFlow.collectAsState()
 
+    // Back Button Fix:
+    //  - Viewfinder -> returns cleanly to Hub (never exits app!)
+    //  - Settings (page 1) -> slides back to Hub (page 0)
+    //  - Hub (page 0) -> safe double-back-to-exit (or moveTaskToBack if actively streaming)
+    BackHandler {
+        when {
+            showViewfinder -> {
+                service?.updateConfig { it.copy(oledSaverEnabled = false) }
+                if (!telemetry.isStreaming) service?.stopTestCamera()
+                showViewfinder = false
+            }
+            pagerState.currentPage != 0 -> {
+                scope.launch { pagerState.animateScrollToPage(0) }
+            }
+            else -> {
+                val now = System.currentTimeMillis()
+                if (now - lastBackPressMs < 2000L) {
+                    val act = context as? Activity
+                    if (telemetry.isStreaming) {
+                        act?.moveTaskToBack(true)
+                    } else {
+                        act?.finish()
+                    }
+                } else {
+                    lastBackPressMs = now
+                    val msg = if (telemetry.isStreaming) {
+                        "Press back again to run in background"
+                    } else {
+                        "Press back again to exit"
+                    }
+                    Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     LaunchedEffect(telemetry.isStreaming) {
         if (telemetry.isStreaming && !previousStreamingState) {
-            selectedTab = AppTab.CAMERA
+            showViewfinder = true
         } else if (!telemetry.isStreaming && previousStreamingState) {
             service?.updateConfig { it.copy(oledSaverEnabled = false) }
-            selectedTab = AppTab.HUB
+            showViewfinder = false
         }
         previousStreamingState = telemetry.isStreaming
     }
 
-    LaunchedEffect(service, selectedTab, activePreviewView) {
+    LaunchedEffect(service, showViewfinder, activePreviewView) {
         val svc = service ?: return@LaunchedEffect
-        if (selectedTab == AppTab.CAMERA) {
+        if (showViewfinder) {
             activePreviewView?.let { svc.attachPreviewView(it, forceRefreshSurface = true) }
         }
     }
@@ -218,78 +266,93 @@ private fun PrismCamRoot(
             return@Box
         }
 
-        Crossfade(targetState = selectedTab, label = "tabCrossfade", modifier = Modifier.fillMaxSize()) { tab ->
-            when (tab) {
-                AppTab.HUB -> HubScreen(
-                    config = config,
-                    telemetry = telemetry,
-                    onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
-                    onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
-                    onRefreshIp = { service?.refreshNetworkIp() },
-                    onTestCamera = {
-                        service?.startTestCamera()
-                        selectedTab = AppTab.CAMERA
+        // Swipe + Click Frosted Glass Hub <-> Settings Pager
+        AmbientGlassBackdrop(modifier = Modifier.fillMaxSize()) {
+            HorizontalPager(
+                state = pagerState,
+                modifier = Modifier.fillMaxSize()
+            ) { page ->
+                if (page == 0) {
+                    HubScreen(
+                        config = config,
+                        telemetry = telemetry,
+                        onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
+                        onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
+                        onRefreshIp = { service?.refreshNetworkIp() },
+                        onTestCamera = {
+                            service?.startTestCamera()
+                            showViewfinder = true
+                        }
+                    )
+                } else {
+                    SettingsScreen(
+                        config = config,
+                        telemetry = telemetry,
+                        onUpdateConfig = { transform -> service?.updateConfig(transform) }
+                    )
+                }
+            }
+
+            AnimatedVisibility(
+                visible = !showViewfinder,
+                enter = fadeIn() + slideInVertically { it },
+                exit = fadeOut() + slideOutVertically { it },
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp)
+            ) {
+                val activeTab = if (pagerState.currentPage == 0) AppTab.HUB else AppTab.SETTINGS
+                FloatingNavDock(
+                    selectedTab = activeTab,
+                    onTabSelected = { target ->
+                        val pageIdx = if (target == AppTab.HUB) 0 else 1
+                        scope.launch { pagerState.animateScrollToPage(pageIdx) }
                     }
-                )
-
-                AppTab.CAMERA -> ViewfinderScreen(
-                    config = config,
-                    telemetry = telemetry,
-                    onAttachPreview = { pv ->
-                        activePreviewView = pv
-                        service?.attachPreviewView(pv, forceRefreshSurface = true)
-                    },
-                    onDetachPreview = { pv ->
-                        if (activePreviewView === pv) activePreviewView = null
-                        service?.detachPreviewView(pv)
-                    },
-                    onLifecycleResume = { pv ->
-                        if (pv != null) activePreviewView = pv
-                        service?.onUiResume(pv ?: activePreviewView)
-                    },
-                    onLifecycleStop = { service?.onUiStop() },
-                    onBackToHub = {
-                        service?.updateConfig { it.copy(oledSaverEnabled = false) }
-                        if (!telemetry.isStreaming) service?.stopTestCamera()
-                        selectedTab = AppTab.HUB
-                    },
-                    onTapToFocus = { x, y, lock -> service?.tapToFocus(x, y, lock) },
-                    onZoomChange = { ratio -> service?.setZoomRatio(ratio) },
-                    onToggleTorch = { service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) } },
-                    onFlipCamera = {
-                        service?.updateConfig { it.copy(useFrontCamera = !it.useFrontCamera, torchEnabled = false, focusLocked = false) }
-                    },
-                    onToggleGrid = { service?.updateConfig { it.copy(gridEnabled = !it.gridEnabled) } },
-                    onToggleMirror = { service?.updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) } },
-                    onToggleOledSaver = { service?.updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) } },
-                    onExposureChange = { ev -> service?.updateConfig { it.copy(exposureEv = ev) } },
-                    onFocusModeChange = { mode -> service?.updateConfig { it.copy(focusMode = mode) } },
-                    onManualFocusChange = { dist -> service?.updateConfig { it.copy(manualFocusNormalized = dist) } }
-                )
-
-                AppTab.SETTINGS -> SettingsScreen(
-                    config = config,
-                    telemetry = telemetry,
-                    onUpdateConfig = { transform -> service?.updateConfig(transform) }
                 )
             }
         }
 
+        // Fullscreen Live Camera Viewfinder overlay when streaming or testing camera
         AnimatedVisibility(
-            visible = selectedTab != AppTab.CAMERA,
-            enter = fadeIn() + slideInVertically { it },
-            exit = fadeOut() + slideOutVertically { it },
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(bottom = 16.dp)
+            visible = showViewfinder,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
         ) {
-            FloatingNavDock(
-                selectedTab = selectedTab,
-                onTabSelected = { target ->
-                    if (selectedTab == AppTab.CAMERA && !telemetry.isStreaming) service?.stopTestCamera()
-                    selectedTab = target
-                }
+            ViewfinderScreen(
+                config = config,
+                telemetry = telemetry,
+                onAttachPreview = { pv ->
+                    activePreviewView = pv
+                    service?.attachPreviewView(pv, forceRefreshSurface = true)
+                },
+                onDetachPreview = { pv ->
+                    if (activePreviewView === pv) activePreviewView = null
+                    service?.detachPreviewView(pv)
+                },
+                onLifecycleResume = { pv ->
+                    if (pv != null) activePreviewView = pv
+                    service?.onUiResume(pv ?: activePreviewView)
+                },
+                onLifecycleStop = { service?.onUiStop() },
+                onBackToHub = {
+                    service?.updateConfig { it.copy(oledSaverEnabled = false) }
+                    if (!telemetry.isStreaming) service?.stopTestCamera()
+                    showViewfinder = false
+                },
+                onTapToFocus = { x, y, lock -> service?.tapToFocus(x, y, lock) },
+                onZoomChange = { ratio -> service?.setZoomRatio(ratio) },
+                onToggleTorch = { service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) } },
+                onFlipCamera = {
+                    service?.updateConfig { it.copy(useFrontCamera = !it.useFrontCamera, torchEnabled = false, focusLocked = false) }
+                },
+                onToggleGrid = { service?.updateConfig { it.copy(gridEnabled = !it.gridEnabled) } },
+                onToggleMirror = { service?.updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) } },
+                onToggleOledSaver = { service?.updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) } },
+                onExposureChange = { ev -> service?.updateConfig { it.copy(exposureEv = ev) } },
+                onFocusModeChange = { mode -> service?.updateConfig { it.copy(focusMode = mode) } },
+                onManualFocusChange = { dist -> service?.updateConfig { it.copy(manualFocusNormalized = dist) } }
             )
         }
     }
@@ -298,44 +361,46 @@ private fun PrismCamRoot(
 @Composable
 private fun PermissionRequiredCard(onRequestPermissions: () -> Unit) {
     val palette = LocalPrismColors.current
-    Box(
-        modifier = Modifier.fillMaxSize().background(palette.bg).padding(24.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                Box(
-                    modifier = Modifier.size(64.dp).clip(RoundedCornerShape(20.dp)).background(palette.accent),
-                    contentAlignment = Alignment.Center
+    AmbientGlassBackdrop {
+        Box(
+            modifier = Modifier.fillMaxSize().padding(24.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Icon(Icons.Rounded.Videocam, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(34.dp))
-                }
-                Text("PrismCam Permissions", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                Text(
-                    "Camera and Microphone access are required when your PC connects to PrismCam.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = palette.textSecondary,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(6.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .clip(RoundedCornerShape(16.dp))
-                        .background(palette.accent)
-                        .clickable(onClick = onRequestPermissions),
-                    contentAlignment = Alignment.Center
-                ) {
+                    Box(
+                        modifier = Modifier.size(64.dp).clip(RoundedCornerShape(20.dp)).background(palette.accent),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Rounded.Videocam, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(34.dp))
+                    }
+                    Text("PrismCam Permissions", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
                     Text(
-                        "Grant Access",
-                        style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
-                        color = palette.accentText
+                        "Camera and Microphone access are required when your PC connects to PrismCam.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = palette.textSecondary,
+                        textAlign = TextAlign.Center
                     )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .clip(RoundedCornerShape(16.dp))
+                            .background(palette.accent)
+                            .clickable(onClick = onRequestPermissions),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            "Grant Access",
+                            style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+                            color = palette.accentText
+                        )
+                    }
                 }
             }
         }

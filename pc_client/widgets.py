@@ -1,23 +1,16 @@
 """
-Pixel-accurate DroidCam / OBS "Rachni" Studio widgets & themes for PrismCam PC Client.
-Default Theme: "Rachni" (#242629/#2B2E31 chrome, #1C1E20 recessed panels, #000000 canvas,
-#00BCD4 cyan primary accent, #D84A7E magenta-pink group headers).
-Optional Theme: "Prism Lime" (#0B0D0C obsidian + #A3E635 electric lime).
+Emoji-free DroidCam / OBS Studio widgets for PrismCam v3.0 PC Client.
+Uses dynamically tinted Google Material Symbols SVGs via icon_loader.py.
+  - SourcesPanel: Camera SVG + Name + Live Battery % Pill + Eye/Lock SVGs + full right-click menu
+  - AudioMixerDock: OBS-style -60..0 dB segmented meters + honors Hide in Mixer
 """
 
 from __future__ import annotations
 
 from typing import Any, Optional
 
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import (
-    QColor,
-    QFont,
-    QImage,
-    QLinearGradient,
-    QPainter,
-    QPen,
-)
+from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QLinearGradient, QPainter, QPen
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -26,106 +19,26 @@ from PySide6.QtWidgets import (
     QListWidgetItem,
     QMenu,
     QScrollArea,
-    QSizePolicy,
     QSlider,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
+from icon_loader import load_svg_icon, load_svg_pixmap
 from themes import THEMES, build_stylesheet, get_theme_palette  # noqa: F401
 
 
-# ---------------------------------------------------------------------------
-# Pure Black 16:9 Live Preview Canvas
-# ---------------------------------------------------------------------------
-class PreviewCanvas(QWidget):
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
-        super().__init__(parent)
-        self._image: Optional[QImage] = None
-        self._overlay_text: str = ""
-        self._sub_text: str = ""
-        self._preview_enabled: bool = True
-        self.setMinimumSize(480, 270)
-        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setAttribute(Qt.WA_OpaquePaintEvent, True)
-
-    def set_frame(self, qimage: Optional[QImage]) -> None:
-        self._image = qimage
-        self.update()
-
-    def set_standby(self, title: str = "", subtitle: str = "") -> None:
-        self._image = None
-        self._overlay_text = title
-        self._sub_text = subtitle
-        self.update()
-
-    def set_preview_enabled(self, enabled: bool) -> None:
-        self._preview_enabled = enabled
-        self.update()
-
-    def paintEvent(self, _event) -> None:  # noqa: N802
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
-
-        rect = self.rect()
-        # Rachni surrounding stage chrome
-        painter.fillRect(rect, QColor("#242629"))
-
-        w, h = rect.width(), rect.height()
-        target_ratio = 16.0 / 9.0
-        if (w / max(h, 1)) > target_ratio:
-            stage_h = max(h - 14, 1)
-            stage_w = int(stage_h * target_ratio)
-        else:
-            stage_w = max(w - 14, 1)
-            stage_h = int(stage_w / target_ratio)
-        stage_x = (w - stage_w) // 2
-        stage_y = (h - stage_h) // 2
-        stage_rect = QRect(stage_x, stage_y, stage_w, stage_h)
-
-        # Pure #000000 preview canvas matching Rachni screenshot
-        painter.fillRect(stage_rect, QColor("#000000"))
-
-        if not self._preview_enabled:
-            self._draw_message(painter, stage_rect, "Preview Disabled", "Virtual camera stream remains active.")
-            return
-
-        if self._image is not None and not self._image.isNull():
-            scaled = self._image.scaled(stage_rect.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
-            px = stage_rect.x() + (stage_rect.width() - scaled.width()) // 2
-            py = stage_rect.y() + (stage_rect.height() - scaled.height()) // 2
-            painter.drawImage(px, py, scaled)
-        elif self._overlay_text:
-            self._draw_message(painter, stage_rect, self._overlay_text, self._sub_text)
-
-    def _draw_message(self, painter: QPainter, rect: QRect, title: str, subtitle: str) -> None:
-        painter.setFont(QFont("Segoe UI", 12, QFont.DemiBold))
-        painter.setPen(QColor("#CBD5E1"))
-        painter.drawText(QRect(rect.x(), rect.y() + rect.height() // 2 - 20, rect.width(), 24), Qt.AlignCenter, title)
-        if subtitle:
-            painter.setFont(QFont("Segoe UI", 10))
-            painter.setPen(QColor("#64748B"))
-            painter.drawText(
-                QRect(rect.x() + 16, rect.y() + rect.height() // 2 + 8, rect.width() - 32, 22),
-                Qt.AlignCenter,
-                subtitle,
-            )
-
-
-# ---------------------------------------------------------------------------
-# OBS/Rachni Audio Mixer Dock (-60 to 0 dB with fine ticks)
-# ---------------------------------------------------------------------------
 class DbMeterWidget(QWidget):
     def __init__(self, parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self._level_db: float = -60.0
         self._peak_db: float = -60.0
-        self._muted: bool = False
+        self._muted: bool = True
         self.setFixedHeight(20)
         self.setMinimumWidth(180)
 
-    def set_level_db(self, db: float, decay_step: float = 1.6, muted: bool = False) -> None:
+    def set_level_db(self, db: float, decay_step: float = 1.6, muted: bool = True) -> None:
         self._muted = muted
         clamped = -60.0 if muted else max(-60.0, min(0.0, db))
         self._level_db = clamped if clamped >= self._level_db else max(clamped, self._level_db - decay_step)
@@ -137,14 +50,12 @@ class DbMeterWidget(QWidget):
         w = self.width()
         bar_h = 5
 
-        # OBS zone backgrounds: green (-60..-20), amber (-20..-9), red (-9..0)
         x_20 = (40.0 / 60.0) * w
         x_9 = (51.0 / 60.0) * w
         painter.fillRect(QRectF(0, 0, x_20, bar_h), QColor("#1E4620"))
         painter.fillRect(QRectF(x_20, 0, x_9 - x_20, bar_h), QColor("#573A12"))
         painter.fillRect(QRectF(x_9, 0, w - x_9, bar_h), QColor("#5C1616"))
 
-        # Active signal fill
         norm = max(0.0, min(1.0, (self._level_db + 60.0) / 60.0))
         if not self._muted and norm > 0.005:
             grad = QLinearGradient(0, 0, w, 0)
@@ -156,12 +67,10 @@ class DbMeterWidget(QWidget):
             grad.setColorAt(1.0, QColor("#EF4444"))
             painter.fillRect(QRectF(0, 0, w * norm, bar_h), grad)
 
-        # Peak tick
         peak_norm = max(0.0, min(1.0, (self._peak_db + 60.0) / 60.0))
         if not self._muted and peak_norm > 0.02:
             painter.fillRect(QRectF(min(w - 2.0, peak_norm * w), 0, 2.0, bar_h), QColor("#FFFFFF"))
 
-        # Fine tick marks & labels (-60 .. 0 dB)
         painter.setPen(QPen(QColor("#808890"), 1))
         painter.setFont(QFont("Segoe UI", 6))
         for db in range(-60, 1, 1):
@@ -183,9 +92,10 @@ class AudioMixerChannel(QWidget):
     mute_toggled = Signal(str, bool)
     gear_clicked = Signal(str)
 
-    def __init__(self, source: dict[str, Any], parent: Optional[QWidget] = None) -> None:
+    def __init__(self, source: dict[str, Any], icon_color: str = "#CBD5E1", parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.source_id = source["id"]
+        self._icon_color = icon_color
         layout = QVBoxLayout(self)
         layout.setContentsMargins(8, 6, 8, 8)
         layout.setSpacing(3)
@@ -212,12 +122,12 @@ class AudioMixerChannel(QWidget):
 
         self.mute_btn = QToolButton()
         self.mute_btn.setCheckable(True)
-        self.mute_btn.setChecked(bool(source.get("audio_muted", False)))
-        self.mute_btn.setText("🔇" if self.mute_btn.isChecked() else "🔊")
+        self.mute_btn.setChecked(bool(source.get("audio_muted", True)))
+        self._sync_mute_icon()
         self.mute_btn.toggled.connect(self._on_mute)
 
         self.gear_btn = QToolButton()
-        self.gear_btn.setText("⚙")
+        self.gear_btn.setIcon(load_svg_icon("settings", self._icon_color, 16))
         self.gear_btn.clicked.connect(lambda: self.gear_clicked.emit(self.source_id))
 
         ctrl.addWidget(self.slider, 1)
@@ -225,16 +135,21 @@ class AudioMixerChannel(QWidget):
         ctrl.addWidget(self.gear_btn)
         layout.addLayout(ctrl)
 
+    def _sync_mute_icon(self) -> None:
+        if self.mute_btn.isChecked():
+            self.mute_btn.setIcon(load_svg_icon("volume_off", "#EF4444", 16))
+        else:
+            self.mute_btn.setIcon(load_svg_icon("volume_up", self._icon_color, 16))
+
     def _on_volume(self, value: int) -> None:
         self.volume_changed.emit(self.source_id, value)
         if value == 0:
-            self.db_label.setText("-∞ dB")
+            self.db_label.setText("-inf dB")
         else:
-            db = (value - 100) * 0.6
-            self.db_label.setText(f"{db:.1f} dB")
+            self.db_label.setText(f"{(value - 100) * 0.6:.1f} dB")
 
     def _on_mute(self, muted: bool) -> None:
-        self.mute_btn.setText("🔇" if muted else "🔊")
+        self._sync_mute_icon()
         self.mute_toggled.emit(self.source_id, muted)
 
     def update_level(self, db: float, decay_step: float) -> None:
@@ -247,9 +162,10 @@ class AudioMixerDock(QFrame):
     mute_toggled = Signal(str, bool)
     audio_settings_requested = Signal()
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, icon_color: str = "#CBD5E1", parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("DockFrame")
+        self._icon_color = icon_color
         self._channels: dict[str, AudioMixerChannel] = {}
 
         root = QVBoxLayout(self)
@@ -263,12 +179,12 @@ class AudioMixerDock(QFrame):
         hl.setContentsMargins(6, 0, 4, 0)
         title = QLabel("Audio Mixer")
         title.setObjectName("DockHeaderTitle")
-        pop = QToolButton()
-        pop.setText("⧉")
-        pop.setEnabled(False)
+        self.pop_btn = QToolButton()
+        self.pop_btn.setIcon(load_svg_icon("open_in_new", "#64748B", 13))
+        self.pop_btn.setEnabled(False)
         hl.addWidget(title)
         hl.addStretch()
-        hl.addWidget(pop)
+        hl.addWidget(self.pop_btn)
         root.addWidget(header_bar)
 
         scroll = QScrollArea()
@@ -280,6 +196,9 @@ class AudioMixerDock(QFrame):
         self._list_layout.addStretch()
         scroll.setWidget(self._container)
         root.addWidget(scroll, 1)
+
+    def set_icon_color(self, color: str) -> None:
+        self._icon_color = color
 
     def set_sources(self, sources: list[dict[str, Any]]) -> None:
         for ch in self._channels.values():
@@ -293,7 +212,9 @@ class AudioMixerDock(QFrame):
                 w.deleteLater()
 
         for src in sources:
-            ch = AudioMixerChannel(src)
+            if src.get("hide_in_mixer", False):
+                continue
+            ch = AudioMixerChannel(src, icon_color=self._icon_color)
             ch.volume_changed.connect(self.volume_changed.emit)
             ch.mute_toggled.connect(self.mute_toggled.emit)
             ch.gear_clicked.connect(lambda _id: self.audio_settings_requested.emit())
@@ -306,84 +227,132 @@ class AudioMixerDock(QFrame):
             ch.update_level(active_levels_db.get(sid, -60.0), decay_step=decay_step)
 
 
-# ---------------------------------------------------------------------------
-# OBS/Rachni Bottom-Left Sources Dock
-# ---------------------------------------------------------------------------
 class SourceRowWidget(QWidget):
     visibility_toggled = Signal(str, bool)
     lock_toggled = Signal(str, bool)
 
-    def __init__(self, source: dict[str, Any], status: str = "disconnected", parent: Optional[QWidget] = None) -> None:
+    def __init__(
+        self,
+        source: dict[str, Any],
+        status: str = "disconnected",
+        battery: Optional[int] = None,
+        icon_color: str = "#CBD5E1",
+        accent_color: str = "#A3E635",
+        parent: Optional[QWidget] = None,
+    ) -> None:
         super().__init__(parent)
         self.source_id = source["id"]
+        self._icon_color = icon_color
+        self._accent = accent_color
 
         layout = QHBoxLayout(self)
         layout.setContentsMargins(6, 2, 6, 2)
         layout.setSpacing(6)
 
-        self.icon_label = QLabel("📷")
+        src_type = str(source.get("type", "phone"))
+        ic_name = {
+            "phone": "videocam",
+            "color": "color_lens",
+            "image": "image",
+            "text": "text_fields",
+        }.get(src_type, "videocam")
+        self.icon_label = QLabel()
+        self.icon_label.setPixmap(load_svg_pixmap(ic_name, icon_color, 16))
         self.icon_label.setFixedWidth(18)
 
         self.name_label = QLabel(source["name"])
-        self.name_label.setStyleSheet("font-size: 12px;")
+        row_color = str(source.get("row_color", ""))
+        self.name_label.setStyleSheet(f"font-size: 12px;{' color:' + row_color + ';' if row_color else ''}")
 
-        self.status_dot = QLabel("●")
-        self.status_dot.setFixedWidth(12)
+        # Live Phone Battery Pill
+        self.bat_pill = QFrame()
+        self.bat_pill.setStyleSheet(
+            f"background: rgba(163, 230, 53, 0.12); border: 1px solid {accent_color}; border-radius: 7px;"
+        )
+        bp = QHBoxLayout(self.bat_pill)
+        bp.setContentsMargins(4, 1, 5, 1)
+        bp.setSpacing(2)
+        self.bat_icon = QLabel()
+        self.bat_icon.setPixmap(load_svg_pixmap("battery_std", accent_color, 12))
+        self.bat_lbl = QLabel(f"{int(battery)}%" if battery is not None else "--%")
+        self.bat_lbl.setStyleSheet(f"color: {accent_color}; font-size: 9px; font-weight: 700; border: none; background: transparent;")
+        bp.addWidget(self.bat_icon)
+        bp.addWidget(self.bat_lbl)
+        self.bat_pill.setVisible(src_type == "phone" and battery is not None)
+
+        self.status_dot = QFrame()
+        self.status_dot.setFixedSize(8, 8)
         self.set_status(status)
 
         self.eye_btn = QToolButton()
         self.eye_btn.setCheckable(True)
         self.eye_btn.setChecked(bool(source.get("visible", True)))
-        self.eye_btn.setText("👁" if self.eye_btn.isChecked() else "🚫")
+        self._sync_eye()
         self.eye_btn.setToolTip("Show / Hide")
         self.eye_btn.toggled.connect(self._on_eye)
 
         self.lock_btn = QToolButton()
         self.lock_btn.setCheckable(True)
         self.lock_btn.setChecked(bool(source.get("locked", False)))
-        self.lock_btn.setText("🔒" if self.lock_btn.isChecked() else "🔓")
+        self._sync_lock()
         self.lock_btn.setToolTip("Lock / Unlock")
         self.lock_btn.toggled.connect(self._on_lock)
 
         layout.addWidget(self.icon_label)
         layout.addWidget(self.name_label, 1)
+        layout.addWidget(self.bat_pill)
         layout.addWidget(self.status_dot)
         layout.addWidget(self.eye_btn)
         layout.addWidget(self.lock_btn)
 
+    def _sync_eye(self) -> None:
+        on = self.eye_btn.isChecked()
+        self.eye_btn.setIcon(load_svg_icon("visibility" if on else "visibility_off", self._icon_color if on else "#64748B", 15))
+
+    def _sync_lock(self) -> None:
+        locked = self.lock_btn.isChecked()
+        self.lock_btn.setIcon(load_svg_icon("lock" if locked else "lock_open", "#F59E0B" if locked else "#64748B", 15))
+
     def _on_eye(self, checked: bool) -> None:
-        self.eye_btn.setText("👁" if checked else "🚫")
+        self._sync_eye()
         self.visibility_toggled.emit(self.source_id, checked)
 
     def _on_lock(self, checked: bool) -> None:
-        self.lock_btn.setText("🔒" if checked else "🔓")
+        self._sync_lock()
         self.lock_toggled.emit(self.source_id, checked)
+
+    def set_battery(self, pct: Optional[int]) -> None:
+        if pct is None:
+            self.bat_pill.setVisible(False)
+            return
+        self.bat_lbl.setText(f"{int(pct)}%")
+        self.bat_pill.setVisible(True)
 
     def set_status(self, status: str) -> None:
         if status == "connected":
-            self.status_dot.setStyleSheet("color: #22C55E; font-size: 10px;")
-            self.status_dot.setToolTip("Connected (live frames)")
+            c = "#22C55E"
+            tip = "Connected (live frames)"
         elif status == "reconnecting":
-            self.status_dot.setStyleSheet("color: #F59E0B; font-size: 10px;")
-            self.status_dot.setToolTip("Connecting...")
+            c = "#F59E0B"
+            tip = "Connecting..."
         else:
-            self.status_dot.setStyleSheet("color: #EF4444; font-size: 10px;")
-            self.status_dot.setToolTip("Disconnected")
+            c = "#EF4444"
+            tip = "Disconnected"
+        self.status_dot.setStyleSheet(f"background: {c}; border-radius: 4px;")
+        self.status_dot.setToolTip(tip)
 
 
 class SourcesPanel(QFrame):
     selection_changed = Signal(str)
-    add_wifi_clicked = Signal()
-    add_usb_clicked = Signal()
-    rename_clicked = Signal(str)
-    remove_clicked = Signal(str)
-    properties_clicked = Signal(str)
+    context_action = Signal(str, object)
     visibility_toggled = Signal(str, bool)
     lock_toggled = Signal(str, bool)
 
-    def __init__(self, parent: Optional[QWidget] = None) -> None:
+    def __init__(self, icon_color: str = "#CBD5E1", accent_color: str = "#A3E635", parent: Optional[QWidget] = None) -> None:
         super().__init__(parent)
         self.setObjectName("DockFrame")
+        self._icon_color = icon_color
+        self._accent = accent_color
         self._rows: dict[str, SourceRowWidget] = {}
 
         root = QVBoxLayout(self)
@@ -398,7 +367,7 @@ class SourcesPanel(QFrame):
         title = QLabel("Sources")
         title.setObjectName("DockHeaderTitle")
         pop = QToolButton()
-        pop.setText("⧉")
+        pop.setIcon(load_svg_icon("open_in_new", "#64748B", 13))
         pop.setEnabled(False)
         hl.addWidget(title)
         hl.addStretch()
@@ -409,10 +378,22 @@ class SourcesPanel(QFrame):
         self.list_widget.setContextMenuPolicy(Qt.CustomContextMenu)
         self.list_widget.customContextMenuRequested.connect(self._show_context_menu)
         self.list_widget.currentRowChanged.connect(self._on_row_changed)
-        self.list_widget.itemDoubleClicked.connect(lambda item: self.properties_clicked.emit(item.data(Qt.UserRole)))
+        self.list_widget.itemDoubleClicked.connect(
+            lambda item: self.context_action.emit("properties", item.data(Qt.UserRole))
+        )
         root.addWidget(self.list_widget, 1)
 
-    def set_sources(self, sources: list[dict[str, Any]], selected_id: str, statuses: dict[str, str]) -> None:
+    def set_theme_colors(self, icon_color: str, accent_color: str) -> None:
+        self._icon_color = icon_color
+        self._accent = accent_color
+
+    def set_sources(
+        self,
+        sources: list[dict[str, Any]],
+        selected_id: str,
+        statuses: dict[str, str],
+        batteries: dict[str, int],
+    ) -> None:
         self.list_widget.blockSignals(True)
         self.list_widget.clear()
         self._rows.clear()
@@ -421,10 +402,16 @@ class SourcesPanel(QFrame):
         for idx, src in enumerate(sources):
             item = QListWidgetItem(self.list_widget)
             item.setData(Qt.UserRole, src["id"])
-            row_widget = SourceRowWidget(src, status=statuses.get(src["id"], "disconnected"))
+            row_widget = SourceRowWidget(
+                src,
+                status=statuses.get(src["id"], "disconnected"),
+                battery=batteries.get(src["id"]),
+                icon_color=self._icon_color,
+                accent_color=self._accent,
+            )
             row_widget.visibility_toggled.connect(self.visibility_toggled.emit)
             row_widget.lock_toggled.connect(self.lock_toggled.emit)
-            item.setSizeHint(QSize(0, 28))
+            item.setSizeHint(QSize(0, 30))
             self.list_widget.addItem(item)
             self.list_widget.setItemWidget(item, row_widget)
             self._rows[src["id"]] = row_widget
@@ -440,6 +427,11 @@ class SourcesPanel(QFrame):
         if row is not None:
             row.set_status(status)
 
+    def update_battery(self, source_id: str, pct: int) -> None:
+        row = self._rows.get(source_id)
+        if row is not None:
+            row.set_battery(pct)
+
     def _on_row_changed(self, row: int) -> None:
         item = self.list_widget.item(row)
         if item is not None:
@@ -448,20 +440,47 @@ class SourcesPanel(QFrame):
     def _show_context_menu(self, pos: QPoint) -> None:
         item = self.list_widget.itemAt(pos)
         menu = QMenu(self)
-        add_menu = menu.addMenu("Add")
-        act_wifi = add_menu.addAction("Add Wi-Fi Phone")
-        act_wifi.triggered.connect(self.add_wifi_clicked.emit)
-        act_usb = add_menu.addAction("Add USB (ADB) Phone")
-        act_usb.triggered.connect(self.add_usb_clicked.emit)
+        add_m = menu.addMenu("Add")
+        add_m.addAction("PrismCam Phone (Wi-Fi)").triggered.connect(lambda: self.context_action.emit("add_wifi", None))
+        add_m.addAction("PrismCam Phone (USB ADB)").triggered.connect(lambda: self.context_action.emit("add_usb", None))
+        add_m.addAction("Color Source").triggered.connect(lambda: self.context_action.emit("add_color", None))
+        add_m.addAction("Image").triggered.connect(lambda: self.context_action.emit("add_image", None))
+        add_m.addAction("Text").triggered.connect(lambda: self.context_action.emit("add_text", None))
 
         if item is not None:
             sid = item.data(Qt.UserRole)
+            self.selection_changed.emit(sid)
             menu.addSeparator()
-            act_props = menu.addAction("Properties")
-            act_props.triggered.connect(lambda: self.properties_clicked.emit(sid))
-            act_ren = menu.addAction("Rename")
-            act_ren.triggered.connect(lambda: self.rename_clicked.emit(sid))
-            act_rem = menu.addAction("Remove")
-            act_rem.triggered.connect(lambda: self.remove_clicked.emit(sid))
+            order_m = menu.addMenu("Order")
+            order_m.addAction("Move Up\tCtrl+Up").triggered.connect(lambda: self.context_action.emit("move_up", sid))
+            order_m.addAction("Move Down\tCtrl+Down").triggered.connect(lambda: self.context_action.emit("move_down", sid))
+            order_m.addAction("Move to Top\tCtrl+Home").triggered.connect(lambda: self.context_action.emit("move_top", sid))
+            order_m.addAction("Move to Bottom\tCtrl+End").triggered.connect(lambda: self.context_action.emit("move_bottom", sid))
+
+            tr_m = menu.addMenu("Transform")
+            tr_m.addAction("Edit Transform...\tCtrl+E").triggered.connect(lambda: self.context_action.emit("edit_transform", sid))
+            tr_m.addAction("Copy Transform").triggered.connect(lambda: self.context_action.emit("copy_transform", sid))
+            tr_m.addAction("Paste Transform").triggered.connect(lambda: self.context_action.emit("paste_transform", sid))
+            tr_m.addAction("Reset Transform\tCtrl+R").triggered.connect(lambda: self.context_action.emit("reset_transform", sid))
+            tr_m.addSeparator()
+            tr_m.addAction("Rotate 90 degrees CW").triggered.connect(lambda: self.context_action.emit("rot_cw", sid))
+            tr_m.addAction("Rotate 90 degrees CCW").triggered.connect(lambda: self.context_action.emit("rot_ccw", sid))
+            tr_m.addAction("Rotate 180 degrees").triggered.connect(lambda: self.context_action.emit("rot_180", sid))
+            tr_m.addSeparator()
+            tr_m.addAction("Flip Horizontal").triggered.connect(lambda: self.context_action.emit("flip_h", sid))
+            tr_m.addAction("Flip Vertical").triggered.connect(lambda: self.context_action.emit("flip_v", sid))
+            tr_m.addSeparator()
+            tr_m.addAction("Fit to screen\tCtrl+F").triggered.connect(lambda: self.context_action.emit("fit_screen", sid))
+            tr_m.addAction("Stretch to screen\tCtrl+S").triggered.connect(lambda: self.context_action.emit("stretch_screen", sid))
+            tr_m.addAction("Center to screen\tCtrl+D").triggered.connect(lambda: self.context_action.emit("center_screen", sid))
+
+            menu.addSeparator()
+            menu.addAction("Hide in Mixer").triggered.connect(lambda: self.context_action.emit("toggle_hide_in_mixer", sid))
+            menu.addAction("Set Color").triggered.connect(lambda: self.context_action.emit("set_color", sid))
+            menu.addAction("Rename").triggered.connect(lambda: self.context_action.emit("rename", sid))
+            menu.addAction("Remove").triggered.connect(lambda: self.context_action.emit("remove", sid))
+            menu.addSeparator()
+            menu.addAction("Filters").triggered.connect(lambda: self.context_action.emit("filters", sid))
+            menu.addAction("Properties").triggered.connect(lambda: self.context_action.emit("properties", sid))
 
         menu.exec(self.list_widget.mapToGlobal(pos))

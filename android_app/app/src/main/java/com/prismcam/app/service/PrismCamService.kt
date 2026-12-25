@@ -23,9 +23,11 @@ import com.prismcam.app.engine.AudioLevelMonitor
 import com.prismcam.app.engine.CameraStreamEngine
 import com.prismcam.app.engine.MjpegHttpServer
 import com.prismcam.app.model.ConnectionMode
+import com.prismcam.app.model.FocusMode
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamResolution
 import com.prismcam.app.model.StreamTelemetry
+import com.prismcam.app.model.WhiteBalancePreset
 import com.prismcam.app.util.BatteryMonitor
 import com.prismcam.app.util.NetworkUtils
 import kotlinx.coroutines.Dispatchers
@@ -74,6 +76,12 @@ class PrismCamService : LifecycleService() {
                 lifecycleScope.launch(Dispatchers.Main) {
                     handleClientCountChanged(total, h264, mjpeg)
                 }
+            },
+            onRemoteControl = { action, value ->
+                handleRemoteControl(action, value)
+            },
+            onH264ClientJoined = {
+                cameraEngine.requestKeyFrame()
             }
         )
         audioMonitor = AudioLevelMonitor(this).apply { setMuted(true) }
@@ -242,6 +250,94 @@ class PrismCamService : LifecycleService() {
         }
     }
 
+    private fun handleRemoteControl(action: String, value: String?): Boolean {
+        return when (action) {
+            "flip" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(useFrontCamera = !it.useFrontCamera, torchEnabled = false, focusLocked = false) }
+                }
+                true
+            }
+            "flash", "torch" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(torchEnabled = !it.torchEnabled) }
+                }
+                true
+            }
+            "mirror" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) }
+                }
+                true
+            }
+            "oled" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) }
+                }
+                true
+            }
+            "zoom_in" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    val cur = _config.value.zoomRatio
+                    val maxZ = _telemetry.value.maxZoomRatio
+                    setZoomRatio((cur + 0.25f).coerceAtMost(maxZ))
+                }
+                true
+            }
+            "zoom_out" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    val cur = _config.value.zoomRatio
+                    val minZ = _telemetry.value.minZoomRatio
+                    setZoomRatio((cur - 0.25f).coerceAtLeast(minZ))
+                }
+                true
+            }
+            "zoom" -> {
+                val z = value?.toFloatOrNull() ?: return false
+                lifecycleScope.launch(Dispatchers.Main) {
+                    val minZ = _telemetry.value.minZoomRatio
+                    val maxZ = _telemetry.value.maxZoomRatio
+                    setZoomRatio(z.coerceIn(minZ, maxZ))
+                }
+                true
+            }
+            "ev" -> {
+                val ev = value?.toFloatOrNull() ?: return false
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(exposureEv = ev.coerceIn(-2.0f, 2.0f)) }
+                }
+                true
+            }
+            "wb" -> {
+                val preset = when (value?.lowercase()) {
+                    "daylight" -> WhiteBalancePreset.DAYLIGHT
+                    "warm", "tungsten" -> WhiteBalancePreset.WARM
+                    "cool", "fluorescent", "cloudy" -> WhiteBalancePreset.COOL
+                    else -> WhiteBalancePreset.AUTO
+                }
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(whiteBalance = preset) }
+                }
+                true
+            }
+            "af" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(focusMode = FocusMode.AUTO, focusLocked = false) }
+                    tapToFocus(0.5f, 0.5f, false)
+                }
+                true
+            }
+            "focus" -> {
+                val dist = value?.toFloatOrNull() ?: return false
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(focusMode = FocusMode.MANUAL, manualFocusNormalized = dist.coerceIn(0f, 1f)) }
+                }
+                true
+            }
+            else -> false
+        }
+    }
+
     private fun syncServerMeta(streamingOverride: Boolean? = null) {
         val cfg = _config.value
         val tel = _telemetry.value
@@ -253,7 +349,14 @@ class PrismCamService : LifecycleService() {
             mode = cfg.connectionMode.wireName,
             batteryPercent = tel.batteryPercent,
             micActive = !cfg.micMuted,
-            isStreaming = streamingOverride ?: httpServer.hasActiveClients()
+            isStreaming = streamingOverride ?: httpServer.hasActiveClients(),
+            zoom = cfg.zoomRatio,
+            ev = cfg.exposureEv,
+            flash = cfg.torchEnabled,
+            mirror = cfg.mirrorEnabled,
+            oled = cfg.oledSaverEnabled,
+            wb = cfg.whiteBalance.label,
+            focusMode = cfg.focusMode.label
         )
     }
 
@@ -436,7 +539,7 @@ class PrismCamService : LifecycleService() {
         val path = if (cfg.codec.wireName == "H264") "/h264" else "/video"
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("PrismCam v2.5 • Live (${cfg.codec.wireName})")
+            .setContentTitle("PrismCam v3.0 • Live (${cfg.codec.wireName})")
             .setContentText("http://$ip:${cfg.port}$path")
             .setColor(cfg.theme.accentHex.toInt())
             .setOngoing(true)

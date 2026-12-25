@@ -1,5 +1,6 @@
 package com.prismcam.app.engine
 
+import android.os.Build
 import android.os.SystemClock
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -25,6 +26,7 @@ import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.URLDecoder
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
@@ -51,7 +53,9 @@ data class ServerMetrics(
 
 class MjpegHttpServer(
     private val port: Int = 4747,
-    private val onClientCountChanged: ((total: Int, h264: Int, mjpeg: Int) -> Unit)? = null
+    private val onClientCountChanged: ((total: Int, h264: Int, mjpeg: Int) -> Unit)? = null,
+    private val onRemoteControl: ((action: String, value: String?) -> Boolean)? = null,
+    private val onH264ClientJoined: (() -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var acceptJob: Job? = null
@@ -68,7 +72,7 @@ class MjpegHttpServer(
     )
     private val h264Flow = MutableSharedFlow<StreamPacket>(
         replay = 0,
-        extraBufferCapacity = 4,
+        extraBufferCapacity = 8,
         onBufferOverflow = BufferOverflow.DROP_OLDEST
     )
 
@@ -88,6 +92,15 @@ class MjpegHttpServer(
     private val statusBattery = AtomicInteger(100)
     private val statusMicActive = AtomicReference(false)
     private val statusStreaming = AtomicReference(false)
+    private val statusZoom = AtomicReference(1.0f)
+    private val statusEv = AtomicReference(0.0f)
+    private val statusFlash = AtomicReference(false)
+    private val statusMirror = AtomicReference(false)
+    private val statusOled = AtomicReference(false)
+    private val statusWb = AtomicReference("Auto")
+    private val statusFocusMode = AtomicReference("Auto")
+    private val deviceModelName: String =
+        "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".replace("\"", "")
 
     private val _metrics = MutableStateFlow(ServerMetrics())
     val metrics: StateFlow<ServerMetrics> = _metrics.asStateFlow()
@@ -104,7 +117,14 @@ class MjpegHttpServer(
         mode: String,
         batteryPercent: Int,
         micActive: Boolean,
-        isStreaming: Boolean
+        isStreaming: Boolean,
+        zoom: Float = 1.0f,
+        ev: Float = 0.0f,
+        flash: Boolean = false,
+        mirror: Boolean = false,
+        oled: Boolean = false,
+        wb: String = "Auto",
+        focusMode: String = "Auto"
     ) {
         statusCodec.set(codec)
         statusWidth.set(width)
@@ -114,6 +134,13 @@ class MjpegHttpServer(
         statusBattery.set(batteryPercent)
         statusMicActive.set(micActive)
         statusStreaming.set(isStreaming)
+        statusZoom.set(zoom)
+        statusEv.set(ev)
+        statusFlash.set(flash)
+        statusMirror.set(mirror)
+        statusOled.set(oled)
+        statusWb.set(wb)
+        statusFocusMode.set(focusMode)
     }
 
     fun start() {
@@ -207,7 +234,7 @@ class MjpegHttpServer(
         try {
             socket.tcpNoDelay = true
             socket.keepAlive = true
-            socket.sendBufferSize = 192 * 1024
+            socket.sendBufferSize = 256 * 1024
             socket.soTimeout = 5_000
 
             val reader = BufferedReader(InputStreamReader(socket.getInputStream(), StandardCharsets.US_ASCII))
@@ -218,7 +245,9 @@ class MjpegHttpServer(
                 if (line.isEmpty()) break
             }
 
-            val path = requestLine.split(" ").getOrNull(1)?.substringBefore("?") ?: "/"
+            val fullTarget = requestLine.split(" ").getOrNull(1) ?: "/"
+            val path = fullTarget.substringBefore("?")
+            val query = if (fullTarget.contains("?")) fullTarget.substringAfter("?") else ""
             val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
 
             when (path) {
@@ -226,6 +255,7 @@ class MjpegHttpServer(
                 "/video", "/stream", "/mjpeg" -> streamMjpeg(socket, output, remoteIp)
                 "/snapshot", "/shot.jpg" -> serveSnapshot(output)
                 "/status" -> serveStatusJson(output)
+                "/control" -> serveControl(output, query)
                 else -> serveDashboardHtml(output)
             }
         } catch (_: Exception) {
@@ -233,6 +263,41 @@ class MjpegHttpServer(
         } finally {
             closeClientQuietly(socket)
         }
+    }
+
+    private fun parseQueryParams(query: String): Map<String, String> {
+        if (query.isBlank()) return emptyMap()
+        return query.split("&").mapNotNull { pair ->
+            val idx = pair.indexOf('=')
+            if (idx <= 0) return@mapNotNull null
+            val k = URLDecoder.decode(pair.substring(0, idx), "UTF-8")
+            val v = URLDecoder.decode(pair.substring(idx + 1), "UTF-8")
+            k to v
+        }.toMap()
+    }
+
+    private fun serveControl(output: BufferedOutputStream, query: String) {
+        val params = parseQueryParams(query)
+        val action = params["action"]?.lowercase() ?: ""
+        val value = params["value"]
+        val ok = if (action.isNotEmpty()) {
+            onRemoteControl?.invoke(action, value) ?: false
+        } else {
+            false
+        }
+        val body = """{"ok":$ok,"action":"${action.replace("\"", "")}"}"""
+            .toByteArray(StandardCharsets.UTF_8)
+        val header = buildString {
+            append("HTTP/1.1 ${if (ok) "200 OK" else "400 Bad Request"}\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Content-Type: application/json; charset=utf-8\r\n")
+            append("Content-Length: ${body.size}\r\n")
+            append("Connection: close\r\n\r\n")
+        }.toByteArray(StandardCharsets.US_ASCII)
+        output.write(header)
+        output.write(body)
+        output.flush()
     }
 
     private suspend fun streamH264(socket: Socket, output: BufferedOutputStream, remoteIp: String) {
@@ -243,11 +308,12 @@ class MjpegHttpServer(
         lastClientAddress.set(remoteIp)
         h264Sockets.add(socket)
         notifyClientCountChanged()
+        onH264ClientJoined?.invoke()
 
         try {
             val headers = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Server: PrismCam/2.5\r\n")
+                append("Server: PrismCam/3.0\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                 append("Pragma: no-cache\r\n")
@@ -267,6 +333,7 @@ class MjpegHttpServer(
                 }
                 if (pkt == null) {
                     idleCycles++
+                    onH264ClientJoined?.invoke()
                     try {
                         output.flush()
                     } catch (_: IOException) {
@@ -278,7 +345,6 @@ class MjpegHttpServer(
                 idleCycles = 0
                 lastSentSequence = pkt.sequence
 
-                // Start on a clean IDR keyframe (with SPS/PPS prepended)
                 if (!waitedForKeyFrame) {
                     if (!pkt.isKeyFrame) continue
                     waitedForKeyFrame = true
@@ -305,9 +371,7 @@ class MjpegHttpServer(
                 framesWindow.set(0)
                 bytesWindow.set(0L)
             }
-            if (removed) {
-                notifyClientCountChanged()
-            }
+            if (removed) notifyClientCountChanged()
         }
     }
 
@@ -323,7 +387,7 @@ class MjpegHttpServer(
         try {
             val headers = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Server: PrismCam/2.5\r\n")
+                append("Server: PrismCam/3.0\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                 append("Pragma: no-cache\r\n")
@@ -383,16 +447,12 @@ class MjpegHttpServer(
         } finally {
             val removed = mjpegSockets.remove(socket)
             closeClientQuietly(socket)
-            if (mjpegSockets.isEmpty()) {
-                latestJpeg.set(null)
-            }
+            if (mjpegSockets.isEmpty()) latestJpeg.set(null)
             if (!hasActiveClients()) {
                 framesWindow.set(0)
                 bytesWindow.set(0L)
             }
-            if (removed) {
-                notifyClientCountChanged()
-            }
+            if (removed) notifyClientCountChanged()
         }
     }
 
@@ -466,7 +526,7 @@ class MjpegHttpServer(
             else -> "720p"
         }
         val json = """
-            {"app":"PrismCam","version":"2.5","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size}}
+            {"app":"PrismCam","version":"3.0","deviceModel":"$deviceModelName","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size},"zoom":${statusZoom.get()},"ev":${statusEv.get()},"flash":${statusFlash.get()},"mirror":${statusMirror.get()},"oled":${statusOled.get()},"wb":"${statusWb.get()}","focusMode":"${statusFocusMode.get()}"}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
         val header = buildString {
@@ -513,11 +573,7 @@ class MjpegHttpServer(
     }
 
     private fun closeClientQuietly(socket: Socket) {
-        try {
-            socket.close()
-        } catch (_: Exception) {
-            // Ignored
-        }
+        try { socket.close() } catch (_: Exception) {}
     }
 
     private fun clearAllClients() {
@@ -533,13 +589,7 @@ class MjpegHttpServer(
     }
 
     private fun closeSocketQuietly() {
-        try {
-            serverSocket?.close()
-        } catch (_: Exception) {
-            // Ignored
-        } finally {
-            serverSocket = null
-        }
+        try { serverSocket?.close() } catch (_: Exception) {} finally { serverSocket = null }
     }
 
     fun stop() {
@@ -567,7 +617,7 @@ class MjpegHttpServer(
             <head>
               <meta charset="UTF-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-              <title>PrismCam v2.5 • Live Feed</title>
+              <title>PrismCam v3.0 • Live Feed</title>
               <style>
                 body { background:#0B0D0C; color:#F8FAFC; font-family:system-ui,sans-serif; margin:0; padding:20px; display:flex; flex-direction:column; align-items:center; }
                 .card { background:#151817; border:1px solid #262B29; border-radius:20px; padding:12px 18px; width:100%; max-width:960px; display:flex; justify-content:space-between; margin-bottom:14px; }
@@ -577,10 +627,10 @@ class MjpegHttpServer(
               </style>
             </head>
             <body>
-              <div class="card"><span><b>PrismCam v2.5</b></span><span id="meta">Connecting...</span></div>
+              <div class="card"><span><b>PrismCam v3.0</b></span><span id="meta">Connecting...</span></div>
               <div class="stage"><img src="/video" alt="PrismCam MJPEG Fallback" /></div>
               <script>
-                async function p(){try{const d=await (await fetch('/status',{cache:'no-store'})).json();document.getElementById('meta').innerHTML='<strong>'+(d.active?'LIVE':'STANDBY')+'</strong> • '+d.codec+' • '+d.resolution+' '+d.fps+' FPS • Battery '+d.battery+'%';}catch(e){}}
+                async function p(){try{const d=await (await fetch('/status',{cache:'no-store'})).json();document.getElementById('meta').innerHTML='<strong>'+(d.active?'LIVE':'STANDBY')+'</strong> • '+d.deviceModel+' • '+d.codec+' • '+d.resolution+' '+d.fps+' FPS • Battery '+d.battery+'%';}catch(e){}}
                 p(); setInterval(p, 1000);
               </script>
             </body>

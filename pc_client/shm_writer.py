@@ -1,13 +1,12 @@
 """
-Shared Memory v2 IPC bridge for the "PrismCam Video" DirectShow driver (RGB32/BGRA up to 4K60).
+Zero-OpenCV, zero-allocation Shared Memory v2 IPC bridge for "PrismCam Video" DirectShow driver.
 EXACT binary parity with pc_client/virtual_cam_driver/src/prismcam_defs.h:
   - Mapping name : Local\\PrismCamVideoBuffer_v2
   - SDDL         : D:(A;;GA;;;WD)(A;;GA;;;AC)S:(ML;;NW;;;LW)
   - Header struct: <IIIIIIIIQ (40 bytes) + 24 bytes reserved = 64 bytes total
   - Pixel offset : 64 bytes (bottom-up BGRA32, max 3840x2160x4 bytes)
-  - timestamp_ms : Unix epoch milliseconds (matches C++ GetUnixEpochMs())
-
-Reuses pre-allocated NumPy buffers to eliminate per-frame RAM churn.
+  - Byte order   : B, G, R, A (matches DirectShow MEDIASUBTYPE_RGB32 / BI_RGB little-endian!)
+  - Pure Red check: RGB (255, 0, 0) -> BGRA [0, 0, 255, 255]
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ import threading
 import time
 from typing import Optional
 
-import cv2
 import numpy as np
 
 IS_WINDOWS = sys.platform == "win32"
@@ -36,46 +34,60 @@ HEADER_SIZE = struct.calcsize(HEADER_FORMAT)  # 40 bytes
 PIXEL_OFFSET = 64
 SHM_TOTAL_SIZE = PIXEL_OFFSET + MAX_FRAME_BYTES
 
-STANDBY_BGR = (0x13, 0x14, 0x11)
+# Standby matte dark #111413 in BGRA byte order
+STANDBY_BGRA = np.array([0x13, 0x14, 0x11, 0xFF], dtype=np.uint8)
 
 
-def generate_test_pattern_bgr(width: int, height: int, tick: int) -> np.ndarray:
-    canvas = np.empty((height, width, 3), dtype=np.uint8)
-    bars_bgr = [
-        (0xC0, 0xC0, 0xC0),
-        (0x00, 0xD0, 0xD0),
-        (0xD4, 0xBC, 0x00),
-        (0x35, 0xE6, 0xA3),
-        (0x7E, 0x4A, 0xD8),
-        (0x44, 0x44, 0xEF),
-        (0xD8, 0x5E, 0x1D),
+def rgb_to_bgra(rgb: np.ndarray) -> np.ndarray:
+    """Converts RGB24 (H, W, 3) to BGRA32 (H, W, 4) keeping exact channel fidelity."""
+    h, w = rgb.shape[:2]
+    out = np.empty((h, w, 4), dtype=np.uint8)
+    out[:, :, 0] = rgb[:, :, 2]  # B
+    out[:, :, 1] = rgb[:, :, 1]  # G
+    out[:, :, 2] = rgb[:, :, 0]  # R
+    out[:, :, 3] = 0xFF          # A
+    return out
+
+
+def verify_color_channel_parity() -> bool:
+    """Unit verification: Pure Red RGB (255, 0, 0) -> BGRA [0, 0, 255, 255]."""
+    pure_red_rgb = np.array([[[255, 0, 0]]], dtype=np.uint8)
+    bgra = rgb_to_bgra(pure_red_rgb)
+    return bool(np.array_equal(bgra[0, 0], np.array([0, 0, 255, 255], dtype=np.uint8)))
+
+
+def generate_test_pattern_bgra(width: int, height: int, tick: int) -> np.ndarray:
+    """Pure NumPy SMPTE-style color bars in BGRA order (NO OpenCV/Pillow needed)."""
+    canvas = np.empty((height, width, 4), dtype=np.uint8)
+    bars_bgra = [
+        (0xC0, 0xC0, 0xC0, 0xFF),  # Grey
+        (0x00, 0xD0, 0xD0, 0xFF),  # Yellow
+        (0xD4, 0xBC, 0x00, 0xFF),  # Cyan
+        (0x35, 0xE6, 0xA3, 0xFF),  # Lime
+        (0x7E, 0x4A, 0xD8, 0xFF),  # Magenta
+        (0x00, 0x00, 0xFF, 0xFF),  # Pure Red (verify B=0, G=0, R=255!)
+        (0xFF, 0x00, 0x00, 0xFF),  # Pure Blue (verify B=255, G=0, R=0!)
     ]
-    bar_w = width / len(bars_bgr)
-    top_h = int(height * 0.72)
-    for i, bgr in enumerate(bars_bgr):
-        canvas[:top_h, int(round(i * bar_w)) : int(round((i + 1) * bar_w))] = bgr
+    bar_w = width / len(bars_bgra)
+    top_h = int(height * 0.74)
+    for i, bgra in enumerate(bars_bgra):
+        canvas[:top_h, int(round(i * bar_w)) : int(round((i + 1) * bar_w))] = bgra
 
-    canvas[top_h:, :] = STANDBY_BGR
-    band_y = top_h + int((height - top_h) * 0.35)
+    canvas[top_h:, :] = STANDBY_BGRA
+    # Moving lime scan bar proving live DirectShow output
+    band_y = top_h + int((height - top_h) * 0.42)
     bar_span = max(width // 5, 120)
     move_x = int((tick * 18) % max(width + bar_span, 1)) - bar_span
     bx0 = max(move_x, 0)
     bx1 = min(move_x + bar_span, width)
     if bx1 > bx0:
-        canvas[band_y : band_y + 12, bx0:bx1] = (0x35, 0xE6, 0xA3)
+        canvas[band_y : band_y + 12, bx0:bx1] = (0x35, 0xE6, 0xA3, 0xFF)
 
-    cv2.rectangle(canvas, (4, 4), (width - 5, height - 5), (0x35, 0xE6, 0xA3), 4)
-    label = f"PRISMCAM v2.5 TEST PATTERN  |  {width}x{height}  |  #{tick}"
-    cv2.putText(
-        canvas,
-        label,
-        (max(width // 2 - 300, 24), height - 34),
-        cv2.FONT_HERSHEY_SIMPLEX,
-        0.75,
-        (0xFC, 0xFA, 0xF8),
-        2,
-        cv2.LINE_AA,
-    )
+    # Lime border
+    canvas[:4, :] = (0x35, 0xE6, 0xA3, 0xFF)
+    canvas[-4:, :] = (0x35, 0xE6, 0xA3, 0xFF)
+    canvas[:, :4] = (0x35, 0xE6, 0xA3, 0xFF)
+    canvas[:, -4:] = (0x35, 0xE6, 0xA3, 0xFF)
     return canvas
 
 
@@ -88,10 +100,11 @@ class SharedMemoryWriter:
         self._last_heartbeat_change_t: float = 0.0
         self._lock = threading.Lock()
 
-        # Reusable NumPy buffers (zero per-frame large allocations)
-        self._canvas_buf: Optional[np.ndarray] = None
-        self._bgra_buf: Optional[np.ndarray] = None
+        # Single reusable BGRA output buffer (zero per-frame heap allocation)
+        self._out_buf: Optional[np.ndarray] = None
         self._buf_shape: tuple[int, int] = (0, 0)
+        self._row_idx_cache: dict[tuple[int, int], np.ndarray] = {}
+        self._col_idx_cache: dict[tuple[int, int], np.ndarray] = {}
 
         self.available: bool = False
         self.error_message: str = ""
@@ -105,12 +118,42 @@ class SharedMemoryWriter:
     def frames_written(self) -> int:
         return self._frame_counter
 
-    def _ensure_buffers(self, tw: int, th: int) -> None:
-        if self._buf_shape != (tw, th):
-            self._canvas_buf = np.full((th, tw, 3), STANDBY_BGR, dtype=np.uint8)
-            self._bgra_buf = np.empty((th, tw, 4), dtype=np.uint8)
-            self._bgra_buf[:, :, 3] = 0xFF
+    def _ensure_buffer(self, tw: int, th: int) -> np.ndarray:
+        if self._buf_shape != (tw, th) or self._out_buf is None:
+            self._out_buf = np.empty((th, tw, 4), dtype=np.uint8)
             self._buf_shape = (tw, th)
+        return self._out_buf
+
+    def _nn_scale_into(self, src_bgra: np.ndarray, dst_bgra: np.ndarray, flip_h: bool, flip_v: bool) -> None:
+        src_h, src_w = src_bgra.shape[:2]
+        dst_h, dst_w = dst_bgra.shape[:2]
+
+        # Letterbox/pillarbox preserving aspect ratio
+        scale = min(dst_w / max(src_w, 1), dst_h / max(src_h, 1))
+        nw = max(int(round(src_w * scale)), 1)
+        nh = max(int(round(src_h * scale)), 1)
+
+        if nw != dst_w or nh != dst_h:
+            dst_bgra[:, :] = STANDBY_BGRA
+        ox = (dst_w - nw) // 2
+        oy = (dst_h - nh) // 2
+
+        rk = (src_h, nh)
+        ck = (src_w, nw)
+        ry = self._row_idx_cache.get(rk)
+        if ry is None:
+            ry = (np.arange(nh, dtype=np.int32) * src_h) // nh
+            self._row_idx_cache[rk] = ry
+        cx = self._col_idx_cache.get(ck)
+        if cx is None:
+            cx = (np.arange(nw, dtype=np.int32) * src_w) // nw
+            self._col_idx_cache[ck] = cx
+
+        # DirectShow DIB is bottom-up: invert vertical index unless flip_v cancels it
+        rows = ry if flip_v else ry[::-1]
+        cols = cx[::-1] if flip_h else cx
+
+        dst_bgra[oy : oy + nh, ox : ox + nw] = src_bgra[rows][:, cols]
 
     def _init_mapping(self) -> None:
         try:
@@ -208,35 +251,29 @@ class SharedMemoryWriter:
         active = (self._last_heartbeat_change_t > 0.0) and ((now - self._last_heartbeat_change_t) < 1.5)
         return hb, active
 
-    def write_frame_bgr(self, frame_bgr: np.ndarray, target_w: int = 1280, target_h: int = 720) -> bool:
+    def write_frame_bgra(
+        self,
+        frame_bgra: np.ndarray,
+        target_w: int = 1280,
+        target_h: int = 720,
+        flip_h: bool = False,
+        flip_v: bool = False,
+    ) -> bool:
         if not self.available or self._view_ptr is None:
             return False
 
         tw = max(min(int(target_w), MAX_WIDTH), 160) & ~1
         th = max(min(int(target_h), MAX_HEIGHT), 120) & ~1
-        self._ensure_buffers(tw, th)
-        assert self._canvas_buf is not None and self._bgra_buf is not None
+        src_h, src_w = frame_bgra.shape[:2]
 
-        src_h, src_w = frame_bgr.shape[:2]
-        if src_w == tw and src_h == th:
-            fitted = frame_bgr
+        out_buf = self._ensure_buffer(tw, th)
+        if src_w == tw and src_h == th and not flip_h and not flip_v:
+            # Fast zero-math bottom-up copy into single reusable buffer
+            np.copyto(out_buf, frame_bgra[::-1])
         else:
-            scale = min(tw / max(src_w, 1), th / max(src_h, 1))
-            nw = max(int(round(src_w * scale)), 1)
-            nh = max(int(round(src_h * scale)), 1)
-            resized = cv2.resize(frame_bgr, (nw, nh), interpolation=cv2.INTER_LINEAR)
-            if nw == tw and nh == th:
-                fitted = resized
-            else:
-                self._canvas_buf[:] = STANDBY_BGR
-                ox = (tw - nw) // 2
-                oy = (th - nh) // 2
-                self._canvas_buf[oy : oy + nh, ox : ox + nw] = resized
-                fitted = self._canvas_buf
+            self._nn_scale_into(frame_bgra, out_buf, flip_h=flip_h, flip_v=flip_v)
 
-        # Write bottom-up BGRA32 into reusable buffer (zero allocation per frame)
-        cv2.cvtColor(fitted[::-1], cv2.COLOR_BGR2BGRA, dst=self._bgra_buf)
-        payload_bytes = self._bgra_buf.nbytes
+        payload_bytes = out_buf.nbytes
         if payload_bytes > MAX_FRAME_BYTES:
             return False
 
@@ -258,7 +295,7 @@ class SharedMemoryWriter:
                 hb,
                 ts_ms,
             )
-            ctypes.memmove(self._view_ptr + PIXEL_OFFSET, self._bgra_buf.ctypes.data, payload_bytes)
+            ctypes.memmove(self._view_ptr + PIXEL_OFFSET, out_buf.ctypes.data, payload_bytes)
             ctypes.memmove(self._view_ptr, header, HEADER_SIZE)
         return True
 

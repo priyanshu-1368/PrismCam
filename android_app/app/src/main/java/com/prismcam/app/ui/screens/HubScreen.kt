@@ -113,7 +113,6 @@ fun HubScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.bg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
@@ -129,7 +128,7 @@ fun HubScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = "PrismCam Hub", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                Text(text = "v2.5 • Wireless & USB Virtual Webcam", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                Text(text = "v3.0 • Swipe left for Settings", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
             }
             Box(
                 modifier = Modifier

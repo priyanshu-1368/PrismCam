@@ -21,19 +21,20 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
 import com.prismcam.app.model.AppTab
-import com.prismcam.app.ui.theme.GlassBorder
-import com.prismcam.app.ui.theme.GlassOverlayHeavy
 import com.prismcam.app.ui.theme.LocalPrismColors
 
 @Composable
@@ -42,27 +43,33 @@ fun FloatingNavDock(
     onTabSelected: (AppTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val palette = LocalPrismColors.current
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(32.dp),
-        color = GlassOverlayHeavy,
-        border = BorderStroke(1.dp, GlassBorder),
-        shadowElevation = 14.dp
+        color = palette.surface.copy(alpha = 0.78f),
+        border = BorderStroke(
+            1.dp,
+            Brush.verticalGradient(
+                listOf(Color.White.copy(alpha = 0.18f), Color.White.copy(alpha = 0.05f))
+            )
+        ),
+        shadowElevation = 18.dp
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             DockItem(
                 icon = Icons.Rounded.Hub,
-                contentDescription = "Hub",
+                label = "Hub",
                 selected = selectedTab == AppTab.HUB,
                 onClick = { onTabSelected(AppTab.HUB) }
             )
             DockItem(
                 icon = Icons.Rounded.Settings,
-                contentDescription = "Settings",
+                label = "Settings",
                 selected = selectedTab == AppTab.SETTINGS,
                 onClick = { onTabSelected(AppTab.SETTINGS) }
             )
@@ -73,29 +80,29 @@ fun FloatingNavDock(
 @Composable
 private fun DockItem(
     icon: ImageVector,
-    contentDescription: String,
+    label: String,
     selected: Boolean,
     onClick: () -> Unit
 ) {
     val palette = LocalPrismColors.current
     val bgColor by animateColorAsState(
-        targetValue = if (selected) palette.surface else Color.Transparent,
+        targetValue = if (selected) palette.accent.copy(alpha = 0.16f) else Color.Transparent,
         label = "dockBg"
     )
     val tint by animateColorAsState(
-        targetValue = if (selected) palette.textPrimary else palette.textSecondary,
+        targetValue = if (selected) palette.accent else palette.textSecondary,
         label = "dockTint"
     )
     val interactionSource = remember { MutableInteractionSource() }
 
     Box(
         modifier = Modifier
-            .width(72.dp)
+            .width(106.dp)
             .height(48.dp)
             .clip(CircleShape)
             .background(bgColor)
             .then(
-                if (selected) Modifier.border(1.dp, palette.border, CircleShape) else Modifier
+                if (selected) Modifier.border(1.dp, palette.accent.copy(alpha = 0.42f), CircleShape) else Modifier
             )
             .clickable(
                 interactionSource = interactionSource,
@@ -104,19 +111,20 @@ private fun DockItem(
             ),
         contentAlignment = Alignment.Center
     ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
             Icon(
                 imageVector = icon,
-                contentDescription = contentDescription,
+                contentDescription = label,
                 tint = tint,
-                modifier = Modifier.size(22.dp)
+                modifier = Modifier.size(20.dp)
             )
-            Spacer(modifier = Modifier.height(3.dp))
-            Box(
-                modifier = Modifier
-                    .size(width = if (selected) 14.dp else 4.dp, height = 3.dp)
-                    .clip(CircleShape)
-                    .background(if (selected) palette.accent else Color.Transparent)
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                color = tint
             )
         }
     }

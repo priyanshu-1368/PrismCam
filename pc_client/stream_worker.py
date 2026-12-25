@@ -1,9 +1,12 @@
 """
-Dual-codec ultra-low-latency stream worker (QThread) for PrismCam v2.5:
-  - H.264 mode via PyAV (av) with fflags=nobuffer, flags=low_delay, probesize=32768, analyzeduration=0
-  - MJPEG mode via persistent native HTTP socket (SO_KEEPALIVE, TCP_NODELAY, stale-buffer flush)
-  - Auto-detection via /status JSON endpoint on Android server (port 4747)
-  - Strict 2.5s true-frame watchdog & smart exponential backoff (1s -> 2s -> 4s -> 5s)
+Hardware-accelerated dual-codec stream worker (QThread) for PrismCam v3.0:
+  - ZERO OpenCV / ZERO Pillow! Uses PyAV (d3d11va -> dxva2 -> CPU fallback) for H.264
+    and QImage.fromData() for native persistent HTTP MJPEG fallback.
+  - Decodes directly to BGRA32 (B, G, R, A) to match OpenGL GL_BGRA, QImage.Format_ARGB32,
+    and DirectShow MEDIASUBTYPE_RGB32 -> eliminates blue-skin BGR/RGB/UV swaps!
+  - Drops stale queued packets immediately for ultra-low latency & true 60 FPS.
+  - Polls /status JSON for live phone battery %, deviceModel, zoom, ev, flash, wb, focusMode.
+  - Provides send_remote_control() helper wired to Android GET /control?action=...&value=...
 """
 
 from __future__ import annotations
@@ -14,16 +17,16 @@ import socket
 import threading
 import time
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
-import cv2
 import numpy as np
 from PySide6.QtCore import QThread, Signal
+from PySide6.QtGui import QImage
 
 from system_utils import setup_usb_forwarding
 
 try:
-    import av  # PyAV for ultra-low-CPU H.264 hardware/fast decoding
+    import av
 except ImportError:  # pragma: no cover
     av = None  # type: ignore[assignment]
 
@@ -34,48 +37,6 @@ WATCHDOG_TIMEOUT_SEC = 2.5
 CHUNK_SIZE = 16384
 MAX_BUFFER_BYTES = 2_500_000
 BACKOFF_SCHEDULE = (1.0, 2.0, 4.0, 5.0)
-
-
-def apply_video_transforms_and_filters(frame_bgr: np.ndarray, cfg: dict[str, Any]) -> np.ndarray:
-    rot = int(cfg.get("rotation_steps", 0)) % 4
-    if rot == 1:
-        frame_bgr = cv2.rotate(frame_bgr, cv2.ROTATE_90_CLOCKWISE)
-    elif rot == 2:
-        frame_bgr = cv2.rotate(frame_bgr, cv2.ROTATE_180)
-    elif rot == 3:
-        frame_bgr = cv2.rotate(frame_bgr, cv2.ROTATE_90_COUNTERCLOCKWISE)
-
-    flip_h = bool(cfg.get("flip_h", False))
-    flip_v = bool(cfg.get("flip_v", False))
-    if flip_h and flip_v:
-        frame_bgr = cv2.flip(frame_bgr, -1)
-    elif flip_h:
-        frame_bgr = cv2.flip(frame_bgr, 1)
-    elif flip_v:
-        frame_bgr = cv2.flip(frame_bgr, 0)
-
-    zoom = int(cfg.get("zoom", 100))
-    if zoom > 100:
-        h, w = frame_bgr.shape[:2]
-        factor = min(max(zoom / 100.0, 1.0), 3.0)
-        cw = max(int(w / factor), 16)
-        ch = max(int(h / factor), 16)
-        x0 = (w - cw) // 2
-        y0 = (h - ch) // 2
-        frame_bgr = cv2.resize(frame_bgr[y0 : y0 + ch, x0 : x0 + cw], (w, h), interpolation=cv2.INTER_LINEAR)
-
-    brightness = int(cfg.get("brightness", 0))
-    contrast = int(cfg.get("contrast", 0))
-    if brightness != 0 or contrast != 0:
-        frame_bgr = cv2.convertScaleAbs(frame_bgr, alpha=1.0 + (contrast / 100.0), beta=float(brightness) * 1.2)
-
-    saturation = int(cfg.get("saturation", 0))
-    if saturation != 0:
-        hsv = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2HSV).astype(np.float32)
-        hsv[:, :, 1] = np.clip(hsv[:, :, 1] * max(0.0, 1.0 + (saturation / 100.0)), 0.0, 255.0)
-        frame_bgr = cv2.cvtColor(hsv.astype(np.uint8), cv2.COLOR_HSV2BGR)
-
-    return frame_bgr
 
 
 def parse_host_port(raw_target: str, raw_port: int) -> tuple[str, int]:
@@ -92,18 +53,17 @@ def parse_host_port(raw_target: str, raw_port: int) -> tuple[str, int]:
     return target, raw_port or 4747
 
 
-def _probe_phone_codec(host: str, port: int, bind_ip: Optional[str]) -> Optional[str]:
+def fetch_phone_status(host: str, port: int, bind_ip: Optional[str] = None, timeout: float = 1.8) -> Optional[dict[str, Any]]:
     source_addr = (bind_ip, 0) if (bind_ip and bind_ip != "Default") else None
     conn: Optional[http.client.HTTPConnection] = None
     try:
-        conn = http.client.HTTPConnection(host, port, timeout=2.0, source_address=source_addr)
+        conn = http.client.HTTPConnection(host, port, timeout=timeout, source_address=source_addr)
         conn.request("GET", "/status", headers={"Cache-Control": "no-cache"})
         resp = conn.getresponse()
         if resp.status == 200:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
-            codec = str(data.get("codec", "")).upper()
-            if codec in ("H264", "MJPEG"):
-                return codec
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
     finally:
@@ -113,6 +73,27 @@ def _probe_phone_codec(host: str, port: int, bind_ip: Optional[str]) -> Optional
             except Exception:
                 pass
     return None
+
+
+def send_remote_control(host: str, port: int, action: str, value: Optional[str] = None, timeout: float = 1.5) -> tuple[bool, str]:
+    conn: Optional[http.client.HTTPConnection] = None
+    try:
+        q = f"/control?action={quote(action)}"
+        if value is not None:
+            q += f"&value={quote(str(value))}"
+        conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.request("GET", q, headers={"Cache-Control": "no-cache"})
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="ignore")
+        return resp.status == 200, body
+    except Exception as exc:
+        return False, str(exc)
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _create_persistent_connection(host: str, port: int, bind_ip: Optional[str]) -> http.client.HTTPConnection:
@@ -131,16 +112,30 @@ def _create_persistent_connection(host: str, port: int, bind_ip: Optional[str]) 
     return conn
 
 
+def _qimage_to_bgra(img: QImage) -> Optional[np.ndarray]:
+    if img.isNull():
+        return None
+    # On little-endian x86/x64 Windows, QImage.Format_ARGB32 memory layout is exact B, G, R, A!
+    argb = img.convertToFormat(QImage.Format_ARGB32)
+    w, h = argb.width(), argb.height()
+    bpl = argb.bytesPerLine()
+    ptr = argb.constBits()
+    arr = np.frombuffer(ptr, dtype=np.uint8, count=bpl * h).reshape((h, bpl))
+    return arr[:, : w * 4].reshape((h, w, 4)).copy()
+
+
 class MjpegStreamWorker(QThread):
+    # (source_id, bgra_ndarray, width, height, fps, mbps)
     frame_ready = Signal(str, object, int, int, float, float)
     status_changed = Signal(str, str, str)
+    phone_meta = Signal(str, dict)
     log_message = Signal(str, str)
 
     def __init__(
         self,
         source_id: str,
         source_config: dict[str, Any],
-        preferred_codec: str = "Auto",
+        preferred_codec: str = "H264",
         bind_ip: str = "Default",
         parent=None,
     ) -> None:
@@ -191,69 +186,88 @@ class MjpegStreamWorker(QThread):
     def _emit_log(self, msg: str) -> None:
         self.log_message.emit(self.source_id, f"[{time.strftime('%H:%M:%S')}] {msg}")
 
-    def _stream_h264_pyav(self, host: str, port: int) -> tuple[bool, str]:
+    def _open_h264_container(self, url: str, allow_hw: bool):
+        base_opts = {
+            "fflags": "nobuffer",
+            "flags": "low_delay",
+            "probesize": "32768",
+            "analyzeduration": "0",
+            "rw_timeout": "3500000",
+        }
+        hw_modes = ("d3d11va", "dxva2", None) if allow_hw else (None,)
+        last_err: Optional[Exception] = None
+        for hw in hw_modes:
+            try:
+                opts = dict(base_opts)
+                if hw:
+                    opts["hwaccel"] = hw
+                container = av.open(
+                    url,
+                    format="h264",
+                    options=opts,
+                    timeout=(CONNECT_TIMEOUT_SEC, READ_TIMEOUT_SEC),
+                )
+                stream = container.streams.video[0]
+                stream.thread_type = "SLICE"
+                if hw:
+                    self._emit_log(f"H.264 decoder opened with GPU hwaccel={hw}")
+                else:
+                    self._emit_log("H.264 decoder opened with low-latency CPU SLICE threading")
+                return container, stream
+            except Exception as exc:
+                last_err = exc
+        raise last_err or RuntimeError("Unable to open H.264 stream")
+
+    def _stream_h264_pyav(self, host: str, port: int, allow_hw: bool) -> tuple[bool, str]:
         if av is None:
-            self._emit_log("PyAV (av) not installed — falling back to MJPEG.")
+            self._emit_log("PyAV unavailable — falling back to MJPEG.")
             return False, "PyAV unavailable"
 
         url = f"http://{host}:{port}/h264"
-        self._emit_log(f"Opening H.264 stream (low-latency PyAV): {url}")
+        self._emit_log(f"Connecting H.264: {url}")
         container = None
         decoded_any = False
         is_connected_emitted = False
-        last_valid_t = time.monotonic()
         win_start = time.monotonic()
         win_frames = 0
         current_fps = 0.0
+        last_meta_t = 0.0
 
         try:
-            container = av.open(
-                url,
-                format="h264",
-                options={
-                    "fflags": "nobuffer",
-                    "flags": "low_delay",
-                    "probesize": "32768",
-                    "analyzeduration": "0",
-                    "rw_timeout": "3500000",
-                },
-                timeout=(CONNECT_TIMEOUT_SEC, READ_TIMEOUT_SEC),
-            )
-            stream = container.streams.video[0]
-            stream.thread_type = "AUTO"
-
+            container, stream = self._open_h264_container(url, allow_hw=allow_hw)
             for frame in container.decode(stream):
                 if self._stop_event.is_set():
                     break
-                frame_bgr = frame.to_ndarray(format="bgr24")
-                now = time.monotonic()
-                last_valid_t = now
+
+                # Direct SIMD conversion to BGRA32 (zero UV/BGR swap!)
+                frame_bgra = frame.to_ndarray(format="bgra")
+                h, w = frame_bgra.shape[:2]
                 decoded_any = True
                 win_frames += 1
 
+                now = time.monotonic()
                 elapsed = now - win_start
                 if elapsed >= 0.5:
                     current_fps = win_frames / elapsed
                     win_start = now
                     win_frames = 0
 
-                cfg = self.get_config_copy()
-                processed = apply_video_transforms_and_filters(frame_bgr, cfg)
-                h, w = processed.shape[:2]
-
                 if not is_connected_emitted:
                     is_connected_emitted = True
-                    self._emit_log(f"LIVE [H.264]: {w}x{h} from {url}")
+                    self._emit_log(f"LIVE [H.264 BGRA]: {w}x{h} from {url}")
                     self.status_changed.emit(self.source_id, "connected", f"H.264 {w}x{h}")
 
-                self.frame_ready.emit(self.source_id, processed, w, h, current_fps, 0.0)
+                self.frame_ready.emit(self.source_id, frame_bgra, w, h, current_fps, 0.0)
 
-                if (time.monotonic() - last_valid_t) > WATCHDOG_TIMEOUT_SEC:
-                    return decoded_any, "H.264 watchdog timeout"
+                if (now - last_meta_t) >= 2.5:
+                    last_meta_t = now
+                    meta = fetch_phone_status(host, port, self._bind_ip, timeout=0.9)
+                    if meta:
+                        self.phone_meta.emit(self.source_id, meta)
 
             return decoded_any, "H.264 stream closed (EOF)"
         except Exception as exc:
-            self._emit_log(f"H.264 error on {url}: {exc}")
+            self._emit_log(f"H.264 error: {exc}")
             return decoded_any, str(exc)
         finally:
             if container is not None:
@@ -268,7 +282,7 @@ class MjpegStreamWorker(QThread):
                 return False, "Stopped"
             conn: Optional[http.client.HTTPConnection] = None
             try:
-                self._emit_log(f"Opening MJPEG stream: http://{host}:{port}{path}")
+                self._emit_log(f"Connecting MJPEG: http://{host}:{port}{path}")
                 conn = _create_persistent_connection(host, port, self._bind_ip)
                 self._set_active_conn(conn)
                 conn.request(
@@ -276,20 +290,18 @@ class MjpegStreamWorker(QThread):
                     path,
                     headers={
                         "Host": f"{host}:{port}",
-                        "User-Agent": "PrismCam-Client/2.5",
+                        "User-Agent": "PrismCam-Client/3.0",
                         "Cache-Control": "no-cache",
                         "Connection": "keep-alive",
                     },
                 )
                 resp = conn.getresponse()
                 ctype = resp.getheader("Content-Type", "")
-                self._emit_log(f"HTTP {resp.status} {resp.reason} | {ctype or 'no content-type'}")
                 if resp.status == 404 or "text/html" in ctype.lower():
                     self._close_active_socket()
                     continue
                 if resp.status != 200:
                     return False, f"HTTP {resp.status} {resp.reason}"
-
                 return self._read_mjpeg_loop(resp, host, port, path)
             except (socket.timeout, TimeoutError):
                 return False, "Connection timed out"
@@ -311,6 +323,7 @@ class MjpegStreamWorker(QThread):
         win_bytes = 0
         current_fps = 0.0
         current_mbps = 0.0
+        last_meta_t = 0.0
 
         while not self._stop_event.is_set():
             if (time.monotonic() - last_valid_t) > WATCHDOG_TIMEOUT_SEC:
@@ -330,7 +343,7 @@ class MjpegStreamWorker(QThread):
             buffer.extend(chunk)
             win_bytes += len(chunk)
 
-            # Flush any stale backlog: always decode ONLY the newest complete JPEG
+            # Drop stale backlog: always decode ONLY the newest complete JPEG
             end = buffer.rfind(b"\xff\xd9")
             if end == -1:
                 if len(buffer) > MAX_BUFFER_BYTES:
@@ -346,8 +359,9 @@ class MjpegStreamWorker(QThread):
             if len(jpg_bytes) < 128:
                 continue
 
-            frame_bgr = cv2.imdecode(np.frombuffer(jpg_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
-            if frame_bgr is None or frame_bgr.size == 0:
+            img = QImage.fromData(jpg_bytes, "JPEG")
+            frame_bgra = _qimage_to_bgra(img)
+            if frame_bgra is None:
                 continue
 
             now = time.monotonic()
@@ -363,25 +377,28 @@ class MjpegStreamWorker(QThread):
                 win_frames = 0
                 win_bytes = 0
 
-            cfg = self.get_config_copy()
-            processed = apply_video_transforms_and_filters(frame_bgr, cfg)
-            h, w = processed.shape[:2]
-
+            h, w = frame_bgra.shape[:2]
             if not connected:
                 connected = True
-                self._emit_log(f"LIVE [MJPEG]: {w}x{h} from http://{host}:{port}{path}")
+                self._emit_log(f"LIVE [MJPEG BGRA]: {w}x{h} from http://{host}:{port}{path}")
                 self.status_changed.emit(self.source_id, "connected", f"MJPEG {w}x{h}")
 
-            self.frame_ready.emit(self.source_id, processed, w, h, current_fps, current_mbps)
+            self.frame_ready.emit(self.source_id, frame_bgra, w, h, current_fps, current_mbps)
+
+            if (now - last_meta_t) >= 2.5:
+                last_meta_t = now
+                meta = fetch_phone_status(host, port, self._bind_ip, timeout=0.9)
+                if meta:
+                    self.phone_meta.emit(self.source_id, meta)
 
         return decoded_any, "Stopped"
 
     def run(self) -> None:
         backoff_idx = 0
-
         while not self._stop_event.is_set():
             cfg = self.get_config_copy()
             mode = str(cfg.get("mode", "wifi")).lower()
+            allow_hw = bool(cfg.get("hw_accel", True))
             try:
                 port = int(cfg.get("port", 4747))
             except (TypeError, ValueError):
@@ -405,20 +422,23 @@ class MjpegStreamWorker(QThread):
                     break
                 host, target_port = parse_host_port(raw_ip, port)
 
-            # Determine active codec
-            pref = self._preferred_codec.upper()
-            if pref == "AUTO":
-                detected = _probe_phone_codec(host, target_port, self._bind_ip)
-                use_codec = detected or ("H264" if av is not None else "MJPEG")
+            # Query /status once to get device model, battery, and active codec
+            meta = fetch_phone_status(host, target_port, self._bind_ip)
+            if meta:
+                self.phone_meta.emit(self.source_id, meta)
+
+            src_fmt = str(cfg.get("video_format") or self._preferred_codec).upper()
+            if src_fmt == "AUTO":
+                use_codec = str((meta or {}).get("codec", "H264")).upper()
             else:
-                use_codec = pref
+                use_codec = src_fmt
 
             self.status_changed.emit(self.source_id, "reconnecting", f"Connecting ({use_codec}) to {host}:{target_port}...")
 
             if use_codec == "H264" and av is not None:
-                had_frame, reason = self._stream_h264_pyav(host, target_port)
-                if not had_frame and not self._stop_event.is_set() and pref == "AUTO":
-                    self._emit_log("Auto fallback: trying MJPEG /video...")
+                had_frame, reason = self._stream_h264_pyav(host, target_port, allow_hw=allow_hw)
+                if not had_frame and not self._stop_event.is_set():
+                    self._emit_log("Fallback: trying MJPEG /video...")
                     had_frame, reason = self._stream_mjpeg_native(host, target_port)
             else:
                 had_frame, reason = self._stream_mjpeg_native(host, target_port)

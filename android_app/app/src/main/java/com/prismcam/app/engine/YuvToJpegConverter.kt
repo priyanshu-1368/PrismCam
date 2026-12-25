@@ -54,8 +54,8 @@ class YuvToJpegConverter {
                 )
             }
 
-            // Keep JPEG quality balanced for ultra-low latency and smooth 30/60 FPS
-            val clampedQuality = quality.coerceIn(55, 85)
+            // Static crisp JPEG quality (no automatic quality throttling)
+            val clampedQuality = quality.coerceIn(60, 95)
             outputStream.reset()
             compressRect.set(0, 0, outWidth, outHeight)
 

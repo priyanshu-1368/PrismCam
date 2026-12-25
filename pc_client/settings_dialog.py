@@ -1,9 +1,10 @@
 """
-Studio dialogs matching the exact DroidCam / OBS "Rachni" layout:
-  - SourcePropertiesDialog (Wi-Fi / USB ADB, Flip H/V, Rotate 90°)
-  - FiltersDialog (Brightness, Contrast, Saturation, Zoom)
-  - DiagnosticsDialog (Live decoded/written/heartbeat/x64/x86 counters + 1-click Test Pattern!)
-  - SettingsDialog (Exact 5-tab Rachni layout: General, Audio, Video, Hotkeys, Advanced)
+Emoji-free studio dialogs for PrismCam v3.0 PC Client:
+  - SourcePropertiesDialog (Live GPU mini preview, Activate/Deactivate, WiFi IP, Port,
+    Enable Audio, Allow AVC/H.264 HW accel, USB-gated Resolution, Video Format,
+    auto-discovered Device dropdown + Refresh Device List, Defaults / OK / Cancel)
+  - DiagnosticsDialog (Live decoded/written/heartbeat/x64/x86 counters + 1-click Test Pattern)
+  - SettingsDialog (5-tab SVG sidebar: General, Audio, Video, Hotkeys, Advanced)
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import copy
 from typing import Any, Callable, Optional
 
+import numpy as np
 from PySide6.QtCore import QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QKeySequence
 from PySide6.QtWidgets import (
@@ -30,7 +32,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
-    QSlider,
     QSpinBox,
     QStackedWidget,
     QToolButton,
@@ -38,6 +39,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from gpu_canvas import GpuPreviewCanvas
+from icon_loader import load_svg_icon
 from system_utils import (
     get_driver_arch_status,
     get_driver_status,
@@ -50,172 +53,210 @@ from themes import THEME_NAMES
 
 
 class SourcePropertiesDialog(QDialog):
+    activate_toggled = Signal(str, bool)
+
     def __init__(
         self,
         source: dict[str, Any],
-        title: str = "Source Properties",
+        is_active: bool = False,
+        title: str = "Properties",
         icon: Optional[QIcon] = None,
+        icon_color: str = "#CBD5E1",
         parent: Optional[QWidget] = None,
     ) -> None:
         super().__init__(parent)
-        self.setWindowTitle(title)
+        self.setWindowTitle(f"Properties for '{source.get('name', 'Source')}'" if title == "Properties" else title)
         if icon is not None:
             self.setWindowIcon(icon)
-        self.setMinimumWidth(430)
+        self.resize(560, 610)
         self._source = copy.deepcopy(source)
+        self._is_active = is_active
+        self._icon_color = icon_color
 
         root = QVBoxLayout(self)
+        root.setSpacing(10)
+
+        # Live mini GPU preview at top
+        self.mini_preview = GpuPreviewCanvas(interactive=False)
+        self.mini_preview._show_selection_box = False
+        self.mini_preview.setMinimumHeight(190)
+        self.mini_preview.set_source(self._source)
+        self.mini_preview.set_standby("No Live Signal", "Click Activate to start streaming")
+        root.addWidget(self.mini_preview, 1)
+
+        # Activate / Deactivate button
+        act_row = QHBoxLayout()
+        self.activate_btn = QPushButton("Deactivate" if is_active else "Activate")
+        self.activate_btn.setObjectName("PrimaryDialogButton" if not is_active else "SecondaryButton")
+        self.activate_btn.clicked.connect(self._toggle_activate)
+        act_row.addWidget(self.activate_btn)
+        act_row.addStretch()
+        root.addLayout(act_row)
+
         form = QFormLayout()
-        form.setSpacing(10)
+        form.setSpacing(8)
+        form.setLabelAlignment(Qt.AlignRight)
 
         self.name_edit = QLineEdit(str(self._source.get("name", "Phone Camera")))
+        form.addRow("Source Name", self.name_edit)
+
         self.mode_combo = QComboBox()
         self.mode_combo.addItem("Wi-Fi (LAN)", "wifi")
         self.mode_combo.addItem("USB (Wired ADB)", "usb")
         self.mode_combo.setCurrentIndex(1 if self._source.get("mode") == "usb" else 0)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        form.addRow("Connection Mode", self.mode_combo)
 
         self.ip_edit = QLineEdit(str(self._source.get("ip", "192.168.1.10")))
         self.ip_edit.setPlaceholderText("e.g. 192.168.1.42")
+        form.addRow("WiFi IP", self.ip_edit)
+
         self.port_spin = QSpinBox()
         self.port_spin.setRange(1, 65535)
         self.port_spin.setValue(int(self._source.get("port", 4747)))
+        form.addRow("Port", self.port_spin)
 
-        form.addRow("Source Name:", self.name_edit)
-        form.addRow("Connection Mode:", self.mode_combo)
-        form.addRow("Phone IP Address:", self.ip_edit)
-        form.addRow("Port:", self.port_spin)
+        self.enable_audio_cb = QCheckBox("Enable Audio (OFF by default)")
+        self.enable_audio_cb.setChecked(bool(self._source.get("enable_audio", False)))
+        form.addRow("", self.enable_audio_cb)
 
-        self.usb_hint = QLabel("Uses bundled adb.exe beside PrismCam-Client.exe and forwards tcp:4747 → 127.0.0.1.")
-        self.usb_hint.setWordWrap(True)
-        self.usb_hint.setStyleSheet("color: #94A3B8; font-size: 11px;")
-        self.usb_auto_cb = QCheckBox("USB Plug-and-Play Auto-Connect (auto-detect adb devices)")
+        self.hw_accel_cb = QCheckBox("Allow AVC/H.264 hardware acceleration (D3D11VA / DXVA2)")
+        self.hw_accel_cb.setChecked(bool(self._source.get("hw_accel", True)))
+        form.addRow("", self.hw_accel_cb)
+
+        self.res_combo = QComboBox()
+        self.res_combo.addItem("640x480", "640x480")
+        self.res_combo.addItem("1280x720", "1280x720")
+        self.res_combo.addItem("1920x1080", "1920x1080")
+        self.res_combo.addItem("2560x1440 (USB Only)", "2560x1440")
+        self.res_combo.addItem("3840x2160 (USB Only)", "3840x2160")
+        ri = self.res_combo.findData(str(self._source.get("resolution", "1920x1080")))
+        self.res_combo.setCurrentIndex(ri if ri >= 0 else 2)
+        form.addRow("Resolution", self.res_combo)
+
+        self.fmt_combo = QComboBox()
+        self.fmt_combo.addItem("AVC/H.264 (Recommended)", "H264")
+        self.fmt_combo.addItem("MJPEG (Universal Fallback)", "MJPEG")
+        fi = self.fmt_combo.findData(str(self._source.get("video_format", "H264")).upper())
+        self.fmt_combo.setCurrentIndex(fi if fi >= 0 else 0)
+        form.addRow("Video Format", self.fmt_combo)
+
+        dev_row = QHBoxLayout()
+        self.device_combo = QComboBox()
+        self.device_combo.setEditable(True)
+        self.refresh_dev_btn = QPushButton(" Refresh Device List")
+        self.refresh_dev_btn.setIcon(load_svg_icon("refresh", icon_color, 16))
+        self.refresh_dev_btn.setObjectName("SecondaryButton")
+        self.refresh_dev_btn.clicked.connect(self._refresh_devices)
+        dev_row.addWidget(self.device_combo, 1)
+        dev_row.addWidget(self.refresh_dev_btn)
+        form.addRow("Device", dev_row)
+
+        self.usb_auto_cb = QCheckBox("USB Plug-and-Play Auto-Connect")
         self.usb_auto_cb.setChecked(bool(self._source.get("usb_auto_connect", True)))
-        form.addRow("", self.usb_hint)
         form.addRow("", self.usb_auto_cb)
         root.addLayout(form)
 
-        t_group = QGroupBox("Orientation & Flip")
-        t_layout = QHBoxLayout(t_group)
-        self.flip_h_cb = QCheckBox("Flip Horizontal")
-        self.flip_h_cb.setChecked(bool(self._source.get("flip_h", False)))
-        self.flip_v_cb = QCheckBox("Flip Vertical")
-        self.flip_v_cb.setChecked(bool(self._source.get("flip_v", False)))
-        self.rot_combo = QComboBox()
-        for deg in (0, 90, 180, 270):
-            self.rot_combo.addItem(f"Rotate {deg}°", deg // 90)
-        self.rot_combo.setCurrentIndex(int(self._source.get("rotation_steps", 0)) % 4)
-        t_layout.addWidget(self.flip_h_cb)
-        t_layout.addWidget(self.flip_v_cb)
-        t_layout.addWidget(self.rot_combo)
-        root.addWidget(t_group)
-
+        # Properly spaced Defaults / OK / Cancel buttons
         btns = QHBoxLayout()
         btns.setSpacing(10)
-        btns.addStretch()
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.setObjectName("SecondaryButton")
-        cancel_btn.clicked.connect(self.reject)
+        defaults_btn = QPushButton("Defaults")
+        defaults_btn.setObjectName("SecondaryButton")
+        defaults_btn.clicked.connect(self._restore_defaults)
         ok_btn = QPushButton("OK")
         ok_btn.setObjectName("PrimaryDialogButton")
         ok_btn.clicked.connect(self.accept)
+        cancel_btn = QPushButton("Cancel")
+        cancel_btn.setObjectName("SecondaryButton")
+        cancel_btn.clicked.connect(self.reject)
+        btns.addWidget(defaults_btn)
+        btns.addStretch()
         btns.addWidget(ok_btn)
         btns.addWidget(cancel_btn)
         root.addLayout(btns)
+
         self._on_mode_changed()
+        self._refresh_devices()
+
+    def push_frame(self, frame_bgra: Optional[np.ndarray]) -> None:
+        self.mini_preview.set_frame_bgra(frame_bgra)
+
+    def _toggle_activate(self) -> None:
+        self._is_active = not self._is_active
+        self.activate_btn.setText("Deactivate" if self._is_active else "Activate")
+        self.activate_btn.setObjectName("SecondaryButton" if self._is_active else "PrimaryDialogButton")
+        self.activate_btn.style().unpolish(self.activate_btn)
+        self.activate_btn.style().polish(self.activate_btn)
+        self.activate_toggled.emit(self._source["id"], self._is_active)
 
     def _on_mode_changed(self) -> None:
         is_usb = self.mode_combo.currentData() == "usb"
         self.ip_edit.setEnabled(not is_usb)
-        self.usb_hint.setVisible(is_usb)
-        self.usb_auto_cb.setVisible(is_usb)
+        self.usb_auto_cb.setEnabled(is_usb)
+        if is_usb:
+            self.ip_edit.setText("127.0.0.1")
+        else:
+            # Enforce Wi-Fi 1080p cap
+            cur_res = str(self.res_combo.currentData())
+            if cur_res in ("2560x1440", "3840x2160"):
+                self.res_combo.setCurrentIndex(2)
+
+    def _refresh_devices(self) -> None:
+        cur_ip = self.ip_edit.text().strip()
+        self.device_combo.clear()
+        adb_path = resolve_adb_path()
+        if adb_path:
+            rc, out, _ = run_adb_command(adb_path, ["devices", "-l"], timeout=3.0)
+            if rc == 0:
+                for line in out.splitlines()[1:]:
+                    line = line.strip()
+                    if "device" in line and "unauthorized" not in line and "offline" not in line:
+                        parts = line.split()
+                        serial = parts[0]
+                        model = next((p.split("=", 1)[1] for p in parts if p.startswith("model=")), serial)
+                        self.device_combo.addItem(f"USB: {model} ({serial})", f"usb:{serial}")
+        if cur_ip and cur_ip != "127.0.0.1":
+            self.device_combo.addItem(f"Wi-Fi: {cur_ip}:{self.port_spin.value()}", f"wifi:{cur_ip}")
+        if self.device_combo.count() == 0:
+            self.device_combo.addItem("No USB devices detected (enter Wi-Fi IP)", "")
+
+    def _restore_defaults(self) -> None:
+        self.port_spin.setValue(4747)
+        self.enable_audio_cb.setChecked(False)
+        self.hw_accel_cb.setChecked(True)
+        self.res_combo.setCurrentIndex(2)
+        self.fmt_combo.setCurrentIndex(0)
 
     def get_updated_source(self) -> dict[str, Any]:
         mode = str(self.mode_combo.currentData())
-        self._source["name"] = self.name_edit.text().strip() or "Phone Camera"
-        self._source["mode"] = mode
-        self._source["ip"] = "127.0.0.1" if mode == "usb" else self.ip_edit.text().strip()
-        self._source["port"] = int(self.port_spin.value())
-        self._source["usb_auto_connect"] = self.usb_auto_cb.isChecked()
-        self._source["flip_h"] = self.flip_h_cb.isChecked()
-        self._source["flip_v"] = self.flip_v_cb.isChecked()
-        self._source["rotation_steps"] = int(self.rot_combo.currentData())
+        res = str(self.res_combo.currentData())
+        if mode == "wifi" and res in ("2560x1440", "3840x2160"):
+            res = "1920x1080"
+        self._source.update(
+            {
+                "name": self.name_edit.text().strip() or "Phone Camera",
+                "mode": mode,
+                "ip": "127.0.0.1" if mode == "usb" else (self.ip_edit.text().strip() or "192.168.1.10"),
+                "port": int(self.port_spin.value()),
+                "enable_audio": self.enable_audio_cb.isChecked(),
+                "audio_muted": not self.enable_audio_cb.isChecked(),
+                "hw_accel": self.hw_accel_cb.isChecked(),
+                "resolution": res,
+                "video_format": str(self.fmt_combo.currentData()),
+                "device_label": self.device_combo.currentText(),
+                "usb_auto_connect": self.usb_auto_cb.isChecked(),
+            }
+        )
         return self._source
-
-
-class FiltersDialog(QDialog):
-    filters_changed = Signal(dict)
-
-    def __init__(
-        self,
-        source: dict[str, Any],
-        icon: Optional[QIcon] = None,
-        parent: Optional[QWidget] = None,
-    ) -> None:
-        super().__init__(parent)
-        self.setWindowTitle(f"Filters — {source.get('name', 'Source')}")
-        if icon is not None:
-            self.setWindowIcon(icon)
-        self.setMinimumWidth(400)
-        self._values = {
-            "brightness": int(source.get("brightness", 0)),
-            "contrast": int(source.get("contrast", 0)),
-            "saturation": int(source.get("saturation", 0)),
-            "zoom": int(source.get("zoom", 100)),
-        }
-        self._sliders: dict[str, QSlider] = {}
-
-        root = QVBoxLayout(self)
-        form = QFormLayout()
-        form.setSpacing(12)
-        for key, label, mn, mx, suffix in [
-            ("brightness", "Brightness", -100, 100, ""),
-            ("contrast", "Contrast", -100, 100, ""),
-            ("saturation", "Saturation", -100, 100, ""),
-            ("zoom", "Digital Zoom", 100, 300, "%"),
-        ]:
-            row = QHBoxLayout()
-            slider = QSlider(Qt.Horizontal)
-            slider.setRange(mn, mx)
-            slider.setValue(self._values[key])
-            val_lbl = QLabel(f"{self._values[key]}{suffix}")
-            val_lbl.setFixedWidth(44)
-            val_lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            slider.valueChanged.connect(lambda v, k=key, lbl=val_lbl, sfx=suffix: self._on_change(k, v, lbl, sfx))
-            row.addWidget(slider, 1)
-            row.addWidget(val_lbl)
-            form.addRow(f"{label}:", row)
-            self._sliders[key] = slider
-
-        root.addLayout(form)
-        bottom = QHBoxLayout()
-        reset_btn = QPushButton("Reset Defaults")
-        reset_btn.clicked.connect(self._reset)
-        close_btn = QPushButton("Close")
-        close_btn.setObjectName("AccentButton")
-        close_btn.clicked.connect(self.accept)
-        bottom.addWidget(reset_btn)
-        bottom.addStretch()
-        bottom.addWidget(close_btn)
-        root.addLayout(bottom)
-
-    def _on_change(self, key: str, value: int, label: QLabel, suffix: str) -> None:
-        self._values[key] = value
-        label.setText(f"{value}{suffix}")
-        self.filters_changed.emit(dict(self._values))
-
-    def _reset(self) -> None:
-        for key, val in {"brightness": 0, "contrast": 0, "saturation": 0, "zoom": 100}.items():
-            self._sliders[key].setValue(val)
 
 
 class DiagnosticsDialog(QDialog):
     def __init__(
         self,
         stats_provider: Callable[[], dict[str, Any]],
-        logs_provider: Callable[[], list[str]],
-        is_test_pattern_active: Callable[[], bool],
         on_toggle_test_pattern: Callable[[bool], None],
+        initial_test_pattern: bool,
+        logs: list[str],
         icon: Optional[QIcon] = None,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -223,123 +264,88 @@ class DiagnosticsDialog(QDialog):
         self.setWindowTitle("Driver Status & Diagnostics")
         if icon is not None:
             self.setWindowIcon(icon)
-        self.resize(700, 540)
+        self.resize(650, 500)
         self._stats_provider = stats_provider
-        self._logs_provider = logs_provider
-        self._is_test_pattern_active = is_test_pattern_active
         self._on_toggle_test_pattern = on_toggle_test_pattern
 
         root = QVBoxLayout(self)
+        root.setSpacing(10)
 
-        # Live Pipeline Counters Group
-        pipe_grp = QGroupBox("Live Virtual Camera Pipeline (Shared Memory v2)")
-        pipe_form = QFormLayout(pipe_grp)
+        grp = QGroupBox("Live Pipeline Counters (Shared Memory v2 — BGRA32)")
+        form = QFormLayout(grp)
+        form.setSpacing(6)
         self.lbl_decoded = QLabel("0")
         self.lbl_written = QLabel("0")
         self.lbl_reader = QLabel("NO")
-        self.lbl_arch = QLabel("x64: -- | x86: --")
-        pipe_form.addRow("Phone Frames Decoded:", self.lbl_decoded)
-        pipe_form.addRow("Shared Memory Frames Written:", self.lbl_written)
-        pipe_form.addRow("OBS/App Driver Reader Active:", self.lbl_reader)
-        pipe_form.addRow("Driver DLL Registered (x64/x86):", self.lbl_arch)
+        self.lbl_arch = QLabel("Checking...")
+        self.lbl_detail = QLabel("")
+        self.lbl_detail.setWordWrap(True)
+        form.addRow("Phone Frames Decoded:", self.lbl_decoded)
+        form.addRow("Shared Memory Frames Written:", self.lbl_written)
+        form.addRow("OBS / App Driver Reader Active:", self.lbl_reader)
+        form.addRow("Driver DLL Registered (x64 / x86):", self.lbl_arch)
+        form.addRow("Registry Detail:", self.lbl_detail)
+        root.addWidget(grp)
 
-        btn_row = QHBoxLayout()
-        self.test_btn = QPushButton()
+        ctrl_row = QHBoxLayout()
+        ctrl_row.setSpacing(10)
+        self.test_btn = QPushButton("Send Test Pattern to Virtual Cam")
         self.test_btn.setCheckable(True)
-        self.test_btn.setChecked(self._is_test_pattern_active())
-        self.test_btn.clicked.connect(self._toggle_test)
-        install_btn = QPushButton("Run Install_Driver.bat")
-        install_btn.clicked.connect(self._run_installer)
-        btn_row.addWidget(self.test_btn)
-        btn_row.addWidget(install_btn)
-        btn_row.addStretch()
-        pipe_form.addRow("", btn_row)
-        root.addWidget(pipe_grp)
+        self.test_btn.setChecked(initial_test_pattern)
+        self.test_btn.setObjectName("PrimaryDialogButton" if initial_test_pattern else "SecondaryButton")
+        self.test_btn.toggled.connect(self._toggle_pattern)
+        inst_btn = QPushButton("Run Install_Driver.bat")
+        inst_btn.setObjectName("SecondaryButton")
+        inst_btn.clicked.connect(self._run_installer)
+        ctrl_row.addWidget(self.test_btn)
+        ctrl_row.addWidget(inst_btn)
+        ctrl_row.addStretch()
+        root.addLayout(ctrl_row)
 
-        # ADB Group
-        adb_grp = QGroupBox("Bundled ADB (USB Wired Mode)")
-        adb_layout = QHBoxLayout(adb_grp)
-        self.adb_lbl = QLabel()
-        self.adb_lbl.setWordWrap(True)
-        adb_btn = QPushButton("Check USB Devices")
-        adb_btn.clicked.connect(self._check_adb)
-        adb_layout.addWidget(self.adb_lbl, 1)
-        adb_layout.addWidget(adb_btn)
-        root.addWidget(adb_grp)
-
-        # Logs Group
-        log_grp = QGroupBox("Connection & MJPEG Diagnostics Log")
-        log_layout = QVBoxLayout(log_grp)
-        self.log_view = QPlainTextEdit()
-        self.log_view.setReadOnly(True)
-        log_layout.addWidget(self.log_view)
-        root.addWidget(log_grp, 1)
+        root.addWidget(QLabel("Stream & Connection Logs:"))
+        self.log_box = QPlainTextEdit()
+        self.log_box.setReadOnly(True)
+        self.log_box.setPlainText("\n".join(logs[-250:]))
+        root.addWidget(self.log_box, 1)
 
         close_row = QHBoxLayout()
         close_row.addStretch()
         close_btn = QPushButton("Close")
-        close_btn.setObjectName("AccentButton")
+        close_btn.setObjectName("PrimaryDialogButton")
         close_btn.clicked.connect(self.accept)
         close_row.addWidget(close_btn)
         root.addLayout(close_row)
 
-        self._update_test_btn()
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.timeout.connect(self._refresh)
+        self._refresh_timer.start(350)
         self._refresh()
-        self._timer = QTimer(self)
-        self._timer.timeout.connect(self._refresh)
-        self._timer.start(500)
 
-    def _update_test_btn(self) -> None:
-        active = self.test_btn.isChecked()
-        self.test_btn.setText("Stop Test Pattern" if active else "Send Test Pattern to Virtual Cam")
-        self.test_btn.setObjectName("StopButton" if active else "AccentButton")
+    def _toggle_pattern(self, checked: bool) -> None:
+        self._on_toggle_test_pattern(checked)
+        self.test_btn.setText("Stop Test Pattern" if checked else "Send Test Pattern to Virtual Cam")
+        self.test_btn.setObjectName("PrimaryDialogButton" if checked else "SecondaryButton")
         self.test_btn.style().unpolish(self.test_btn)
         self.test_btn.style().polish(self.test_btn)
 
-    def _toggle_test(self) -> None:
-        self._on_toggle_test_pattern(self.test_btn.isChecked())
-        self._update_test_btn()
-
-    def _refresh(self) -> None:
-        st = self._stats_provider()
-        self.lbl_decoded.setText(str(st.get("decoded", 0)))
-        self.lbl_written.setText(str(st.get("written", 0)))
-        hb = st.get("heartbeat", 0)
-        reader_active = bool(st.get("reader_active", False))
-        if reader_active:
-            self.lbl_reader.setText(f"<span style='color:#22C55E; font-weight:700;'>YES</span>  (heartbeat #{hb})")
-        else:
-            self.lbl_reader.setText(f"<span style='color:#EF4444; font-weight:700;'>NO</span>  (heartbeat #{hb})")
-
-        arch = get_driver_arch_status()
-        x64_txt = "<span style='color:#22C55E;'>YES</span>" if arch["x64"] else "<span style='color:#EF4444;'>NO</span>"
-        x86_txt = "<span style='color:#22C55E;'>YES</span>" if arch["x86"] else "<span style='color:#EF4444;'>NO</span>"
-        self.lbl_arch.setText(f"x64: {x64_txt}  |  x86: {x86_txt}")
-
-        adb = resolve_adb_path()
-        if not self.adb_lbl.text():
-            self.adb_lbl.setText(f"ADB path: {adb}" if adb else "Bundled adb.exe not found.")
-
-        lines = self._logs_provider()
-        self.log_view.setPlainText("\n".join(lines[-300:]) if lines else "No connection events yet.")
-
-    def _check_adb(self) -> None:
-        adb = resolve_adb_path()
-        if not adb:
-            self.adb_lbl.setText("Bundled adb.exe not found.")
-            return
-        rc, out, err = run_adb_command(adb, ["devices"])
-        self.adb_lbl.setText(out if rc == 0 else (err or "ADB command failed."))
-
     def _run_installer(self) -> None:
         ok, msg = launch_driver_installer("Install_Driver.bat")
-        if not ok:
-            QMessageBox.information(self, "Driver Installer", msg)
+        QMessageBox.information(self, "Driver Installer", msg if ok else f"Could not launch:\n{msg}")
+
+    def _refresh(self) -> None:
+        s = self._stats_provider()
+        self.lbl_decoded.setText(str(s.get("decoded", 0)))
+        self.lbl_written.setText(str(s.get("written", 0)))
+        reader_on = bool(s.get("reader_active", False))
+        hb = s.get("reader_heartbeat", 0)
+        self.lbl_reader.setText(f"{'YES' if reader_on else 'NO'} (heartbeat #{hb})")
+        self.lbl_reader.setStyleSheet("color: #22C55E; font-weight: 700;" if reader_on else "color: #EF4444; font-weight: 700;")
+        arch = get_driver_arch_status()
+        self.lbl_arch.setText(f"x64: {'YES' if arch['x64'] else 'NO'}   |   x86: {'YES' if arch['x86'] else 'NO'}")
+        _, detail = get_driver_status()
+        self.lbl_detail.setText(detail)
 
 
-# ---------------------------------------------------------------------------
-# Exact 5-Tab Rachni Settings Dialog
-# ---------------------------------------------------------------------------
 class SettingsDialog(QDialog):
     settings_applied = Signal(dict)
 
@@ -347,6 +353,7 @@ class SettingsDialog(QDialog):
         self,
         config: dict[str, Any],
         icon: Optional[QIcon] = None,
+        icon_color: str = "#CBD5E1",
         initial_tab: int = 0,
         parent: Optional[QWidget] = None,
     ) -> None:
@@ -356,6 +363,7 @@ class SettingsDialog(QDialog):
             self.setWindowIcon(icon)
         self.resize(840, 560)
         self._cfg = copy.deepcopy(config)
+        self._icon_color = icon_color
         self._hotkey_rows: list[tuple[str, QKeySequenceEdit, QLabel, QWidget]] = []
 
         root = QVBoxLayout(self)
@@ -366,30 +374,29 @@ class SettingsDialog(QDialog):
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(0)
 
-        # Left Icon Sidebar (#1C1E20)
         sidebar = QWidget()
         sidebar.setObjectName("SidebarFrame")
-        sidebar.setFixedWidth(156)
+        sidebar.setFixedWidth(160)
         sb_layout = QVBoxLayout(sidebar)
         sb_layout.setContentsMargins(0, 8, 0, 8)
         sb_layout.setSpacing(0)
 
         self.nav_list = QListWidget()
         self.nav_list.setObjectName("SettingsNav")
-        for label in [
-            "⚙   General",
-            "🔊  Audio",
-            "🖥   Video",
-            "⌨   Hotkeys",
-            "🛠   Advanced",
+        self.nav_list.setIconSize(QSize(18, 18))
+        for icon_name, label in [
+            ("settings", "General"),
+            ("volume_up", "Audio"),
+            ("tv", "Video"),
+            ("keyboard", "Hotkeys"),
+            ("build", "Advanced"),
         ]:
-            item = QListWidgetItem(label)
+            item = QListWidgetItem(load_svg_icon(icon_name, icon_color, 18), label)
             item.setSizeHint(QSize(0, 42))
             self.nav_list.addItem(item)
         sb_layout.addWidget(self.nav_list)
         body.addWidget(sidebar)
 
-        # Right Stacked Panel
         right_wrap = QWidget()
         right_layout = QVBoxLayout(right_wrap)
         right_layout.setContentsMargins(16, 12, 16, 8)
@@ -401,10 +408,8 @@ class SettingsDialog(QDialog):
         self.pages.addWidget(self._build_advanced_page())
         right_layout.addWidget(self.pages, 1)
         body.addWidget(right_wrap, 1)
-
         root.addLayout(body, 1)
 
-        # Bottom-right high-contrast OK / Cancel / Apply bar (proper spacing, 88x34, 6px radius)
         footer = QHBoxLayout()
         footer.setContentsMargins(16, 10, 18, 14)
         footer.setSpacing(10)
@@ -445,8 +450,6 @@ class SettingsDialog(QDialog):
         self.theme_combo = QComboBox()
         self.theme_combo.addItems(THEME_NAMES)
         cur_theme = g.get("theme", "Prism Lime")
-        if cur_theme == "Rachni":
-            cur_theme = "Rachni Cyan"
         self.theme_combo.setCurrentText(cur_theme if cur_theme in THEME_NAMES else "Prism Lime")
 
         ss_row = QHBoxLayout()
@@ -500,7 +503,7 @@ class SettingsDialog(QDialog):
         meters_form.setLabelAlignment(Qt.AlignRight)
         self.decay_combo = QComboBox()
         self.decay_combo.addItems(["Fast", "Medium", "Slow"])
-        self.decay_combo.setCurrentText(a.get("decay_rate", "Fast"))
+        self.decay_combo.setCurrentText(a.get("decay_rate", "Medium"))
         self.peak_combo = QComboBox()
         self.peak_combo.addItems(["Sample Peak", "True Peak"])
         self.peak_combo.setCurrentText(a.get("peak_meter_type", "Sample Peak"))
@@ -538,44 +541,37 @@ class SettingsDialog(QDialog):
         self.res_combo.addItem("1080p (1920x1080)", "1920x1080")
         self.res_combo.addItem("1440p (2560x1440) — USB Only", "2560x1440")
         self.res_combo.addItem("4K (3840x2160) — USB Only", "3840x2160")
-        cur_res = v.get("base_resolution", "1920x1080")
-        res_idx = self.res_combo.findData(cur_res)
+        res_idx = self.res_combo.findData(v.get("base_resolution", "1920x1080"))
         self.res_combo.setCurrentIndex(res_idx if res_idx >= 0 else 1)
 
         self.fps_combo = QComboBox()
         self.fps_combo.addItem("60 FPS", 60)
         self.fps_combo.addItem("30 FPS", 30)
         self.fps_combo.addItem("24 FPS", 24)
-        cur_fps = int(v.get("target_fps", 60))
-        fps_idx = self.fps_combo.findData(cur_fps)
+        fps_idx = self.fps_combo.findData(int(v.get("target_fps", 60)))
         self.fps_combo.setCurrentIndex(fps_idx if fps_idx >= 0 else 0)
 
         self.codec_combo = QComboBox()
-        self.codec_combo.addItem("Auto (Recommended)", "Auto")
         self.codec_combo.addItem("H.264 (Hardware Low-CPU)", "H264")
         self.codec_combo.addItem("MJPEG (Universal Fallback)", "MJPEG")
-        cur_codec = str(v.get("codec", "Auto"))
-        codec_idx = self.codec_combo.findData(cur_codec)
+        self.codec_combo.addItem("Auto (Match Phone)", "Auto")
+        codec_idx = self.codec_combo.findData(str(v.get("codec", "H264")))
         self.codec_combo.setCurrentIndex(codec_idx if codec_idx >= 0 else 0)
 
-        self.smart_quality_cb = QCheckBox("Smart Quality (auto-adapt bitrate / JPEG quality for zero lag)")
-        self.smart_quality_cb.setChecked(bool(v.get("smart_quality", True)))
-
         self.quality_preset_combo = QComboBox()
-        self.quality_preset_combo.addItems(["Low", "Balanced", "Ultra"])
-        self.quality_preset_combo.setCurrentText(v.get("quality_preset", "Balanced"))
+        self.quality_preset_combo.addItems(["Standard", "High", "Ultra"])
+        self.quality_preset_combo.setCurrentText(v.get("quality_preset", "High"))
 
-        self.headless_cb = QCheckBox("Low-CPU Headless Mode (hide preview automatically while streaming)")
+        self.headless_cb = QCheckBox("Low-CPU Headless Mode (skip GPU preview while streaming)")
         self.headless_cb.setChecked(bool(v.get("low_cpu_headless", False)))
 
-        wifi_note = QLabel("Note: Wi-Fi (LAN) sources automatically cap output at 1080p @ 60 FPS.")
+        wifi_note = QLabel("Note: Wi-Fi (LAN) sources cap at 1080p @ 60 FPS; USB unlocks 1440p / 4K60.")
         wifi_note.setStyleSheet("color: #94A3B8; font-size: 11px;")
 
         form.addRow("Base Resolution", self.res_combo)
         form.addRow("Target FPS", self.fps_combo)
         form.addRow("Video Format", self.codec_combo)
-        form.addRow("", self.smart_quality_cb)
-        form.addRow("Quality Preset", self.quality_preset_combo)
+        form.addRow("Static Quality Profile", self.quality_preset_combo)
         form.addRow("", self.headless_cb)
         form.addRow("", wifi_note)
         layout.addWidget(grp)
@@ -588,7 +584,6 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(page)
         layout.setSpacing(10)
 
-        # Top Filter + Filter by Hotkey + Trash clear button
         top_bar = QHBoxLayout()
         top_bar.addWidget(QLabel("Filter"))
         self.hk_filter = QLineEdit()
@@ -597,7 +592,7 @@ class SettingsDialog(QDialog):
         self.hk_key_filter = QKeySequenceEdit()
         top_bar.addWidget(self.hk_key_filter, 1)
         clear_btn = QToolButton()
-        clear_btn.setText("🗑")
+        clear_btn.setIcon(load_svg_icon("delete", self._icon_color, 16))
         clear_btn.setToolTip("Clear filters")
         clear_btn.clicked.connect(self._clear_hotkey_filters)
         top_bar.addWidget(clear_btn)
@@ -609,7 +604,6 @@ class SettingsDialog(QDialog):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         container = QWidget()
-        container.setStyleSheet("background-color: #242629;")
         vbox = QVBoxLayout(container)
         vbox.setContentsMargins(10, 10, 10, 10)
         vbox.setSpacing(6)
@@ -620,45 +614,38 @@ class SettingsDialog(QDialog):
             hl.setContentsMargins(0, 1, 0, 1)
             hl.setSpacing(6)
             lbl = QLabel(label_text)
-            lbl.setFixedWidth(180)
+            lbl.setFixedWidth(185)
             lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             edit = QKeySequenceEdit(QKeySequence(value))
             btn_reset = QToolButton()
-            btn_reset.setText("↻")
+            btn_reset.setIcon(load_svg_icon("restart_alt", self._icon_color, 15))
             btn_reset.setToolTip("Reset")
             btn_reset.clicked.connect(lambda _=False, e=edit: e.clear())
             btn_del = QToolButton()
-            btn_del.setText("🗑")
+            btn_del.setIcon(load_svg_icon("delete", self._icon_color, 15))
             btn_del.setToolTip("Clear binding")
             btn_del.clicked.connect(lambda _=False, e=edit: e.clear())
-            btn_add = QToolButton()
-            btn_add.setText("＋")
-            btn_sub = QToolButton()
-            btn_sub.setText("－")
-            btn_sub.clicked.connect(lambda _=False, e=edit: e.clear())
 
             hl.addWidget(lbl)
             hl.addWidget(edit, 1)
             hl.addWidget(btn_reset)
             hl.addWidget(btn_del)
-            hl.addWidget(btn_add)
-            hl.addWidget(btn_sub)
             vbox.addWidget(row_widget)
             self._hotkey_rows.append((key, edit, lbl, row_widget))
 
         for key, label in [
-            ("show_window", "Show *"),
-            ("hide_window", "Hide *"),
-            ("start_virtual_cam", "Start Virtual Camera *"),
-            ("stop_virtual_cam", "Stop Virtual Camera *"),
-            ("enable_preview", "Enable Preview *"),
-            ("disable_preview", "Disable Preview *"),
+            ("show_window", "Show"),
+            ("hide_window", "Hide"),
+            ("start_virtual_cam", "Start Virtual Camera"),
+            ("stop_virtual_cam", "Stop Virtual Camera"),
+            ("enable_preview", "Enable Preview"),
+            ("disable_preview", "Disable Preview"),
             ("screenshot_output", "Screenshot Output"),
             ("screenshot_source", "Screenshot Selected Source"),
         ]:
             add_hotkey_row(key, label, hk.get(key, ""))
 
-        scene_hdr = QLabel("Scene")
+        scene_hdr = QLabel("Sources")
         scene_hdr.setStyleSheet("font-weight: 700; padding-top: 10px;")
         vbox.addWidget(scene_hdr)
 
@@ -666,8 +653,8 @@ class SettingsDialog(QDialog):
         for src in self._cfg.get("sources", []):
             sid = src["id"]
             sname = src["name"]
-            add_hotkey_row(f"src:{sid}:show", f"Show '{sname}' *", src_hks.get(f"src:{sid}:show", ""))
-            add_hotkey_row(f"src:{sid}:hide", f"Hide '{sname}' *", src_hks.get(f"src:{sid}:hide", ""))
+            add_hotkey_row(f"src:{sid}:show", f"Show '{sname}'", src_hks.get(f"src:{sid}:show", ""))
+            add_hotkey_row(f"src:{sid}:hide", f"Hide '{sname}'", src_hks.get(f"src:{sid}:hide", ""))
 
         vbox.addStretch()
         scroll.setWidget(container)
@@ -693,8 +680,8 @@ class SettingsDialog(QDialog):
         vid_form = QFormLayout(vid_grp)
         vid_form.setLabelAlignment(Qt.AlignRight)
         self.renderer_combo = QComboBox()
-        self.renderer_combo.addItems(["Direct3D 11", "OpenGL"])
-        self.renderer_combo.setCurrentText(adv.get("renderer", "Direct3D 11"))
+        self.renderer_combo.addItems(["OpenGL (GPU Shader)", "Direct3D 11"])
+        self.renderer_combo.setCurrentText(adv.get("renderer", "OpenGL (GPU Shader)"))
         vid_form.addRow("Renderer", self.renderer_combo)
         layout.addWidget(vid_grp)
 
@@ -756,7 +743,6 @@ class SettingsDialog(QDialog):
                 "base_resolution": str(self.res_combo.currentData()),
                 "target_fps": int(self.fps_combo.currentData()),
                 "codec": str(self.codec_combo.currentData()),
-                "smart_quality": self.smart_quality_cb.isChecked(),
                 "quality_preset": self.quality_preset_combo.currentText(),
                 "low_cpu_headless": self.headless_cb.isChecked(),
             }

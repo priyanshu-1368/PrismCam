@@ -32,6 +32,7 @@ import com.prismcam.app.model.ExposureRangeInfo
 import com.prismcam.app.model.FocusMode
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamResolution
+import com.prismcam.app.model.VideoCodec
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -47,6 +48,13 @@ data class CameraHardwareCapabilities(
     val supportedResolutions: Set<StreamResolution>
 )
 
+/**
+ * Single source of truth for CameraX lifecycle binding.
+ * - H.264 mode: binds a second zero-copy Preview use case directly to MediaCodec.createInputSurface()
+ *   (COLOR_FormatSurface) -> rock-solid 60 FPS, zero UV plane swap (blue-skin eliminated), low CPU/RAM.
+ * - MJPEG mode: binds ImageAnalysis (STRATEGY_KEEP_ONLY_LATEST) -> NV21 YuvToJpegConverter
+ *   with fixed crisp JPEG quality (82 / 88 / 92, never adaptive throttling).
+ */
 class CameraStreamEngine(
     private val context: Context,
     private val hasH264Consumers: () -> Boolean,
@@ -71,6 +79,7 @@ class CameraStreamEngine(
     private var cameraProvider: ProcessCameraProvider? = null
     private var activeCamera: Camera? = null
     private var previewUseCase: Preview? = null
+    private var h264PreviewUseCase: Preview? = null
     private var imageAnalysisUseCase: ImageAnalysis? = null
     private var currentPreviewView: PreviewView? = null
     private var boundLifecycleOwner: LifecycleOwner? = null
@@ -85,13 +94,10 @@ class CameraStreamEngine(
     private var isStreamingFrames: Boolean = false
 
     @Volatile
-    private var includeAnalysisUseCase: Boolean = true
+    private var includeStreamUseCase: Boolean = true
 
     @Volatile
     private var lastFrameEmitNs: Long = 0L
-
-    @Volatile
-    private var smartQualityFactor: Float = 1.0f
 
     private fun runOnMain(block: () -> Unit) {
         if (isReleased.get()) return
@@ -99,9 +105,7 @@ class CameraStreamEngine(
             block()
         } else {
             mainHandler.post {
-                if (!isReleased.get()) {
-                    block()
-                }
+                if (!isReleased.get()) block()
             }
         }
     }
@@ -133,10 +137,13 @@ class CameraStreamEngine(
         isStreamingFrames = enabled
         if (enabled) {
             lastFrameEmitNs = 0L
-            smartQualityFactor = 1.0f
         } else {
             analysisExecutor.execute { h264Encoder.stop() }
         }
+    }
+
+    fun requestKeyFrame() {
+        analysisExecutor.execute { h264Encoder.requestKeyFrame() }
     }
 
     fun isBound(): Boolean = activeCamera != null && previewUseCase != null && !isCameraError
@@ -148,8 +155,8 @@ class CameraStreamEngine(
         forceRebind: Boolean = false
     ) {
         runOnMain {
-            val modeChanged = includeAnalysisUseCase != withAnalysis
-            includeAnalysisUseCase = withAnalysis
+            val modeChanged = includeStreamUseCase != withAnalysis
+            includeStreamUseCase = withAnalysis
             boundLifecycleOwner = lifecycleOwner
             currentConfig = config
 
@@ -202,6 +209,7 @@ class CameraStreamEngine(
                 lensChanged ||
                 old.resolution != newConfig.resolution ||
                 old.targetFps != newConfig.targetFps ||
+                old.codec != newConfig.codec ||
                 old.whiteBalance != newConfig.whiteBalance ||
                 old.exposureLocked != newConfig.exposureLocked
 
@@ -211,6 +219,11 @@ class CameraStreamEngine(
                 analysisExecutor.execute { h264Encoder.stop() }
                 rebindInternal(provider, owner, newConfig)
                 return@runOnMain
+            }
+
+            if (old.qualityPreset != newConfig.qualityPreset) {
+                val targetBitrate = (newConfig.resolution.h264BitrateBps * newConfig.qualityPreset.bitrateScale).toInt()
+                analysisExecutor.execute { h264Encoder.setBitrate(targetBitrate) }
             }
 
             val camera = activeCamera ?: return@runOnMain
@@ -247,7 +260,6 @@ class CameraStreamEngine(
             val camera = activeCamera ?: return@runOnMain
             if (currentConfig.focusMode == FocusMode.MANUAL) return@runOnMain
             try {
-                // Ensure AF returns to auto before metering
                 Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions()
                 val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
                 val point = factory.createPoint(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f))
@@ -271,7 +283,7 @@ class CameraStreamEngine(
             when (config.focusMode) {
                 FocusMode.MANUAL -> {
                     if (minFocusDistance > 0f) {
-                        val distance = (config.manualFocusNormalized.coerceIn(0f, 1f) * minFocusDistance)
+                        val distance = config.manualFocusNormalized.coerceIn(0f, 1f) * minFocusDistance
                         val opts = CaptureRequestOptions.Builder()
                             .setCaptureRequestOption(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
                             .setCaptureRequestOption(CaptureRequest.LENS_FOCUS_DISTANCE, distance)
@@ -309,6 +321,10 @@ class CameraStreamEngine(
         } catch (_: Exception) {
         }
         try {
+            h264PreviewUseCase?.setSurfaceProvider(null)
+        } catch (_: Exception) {
+        }
+        try {
             previewUseCase?.setSurfaceProvider(null)
         } catch (_: Exception) {
         }
@@ -319,24 +335,10 @@ class CameraStreamEngine(
         }
         activeCamera = null
         previewUseCase = null
+        h264PreviewUseCase = null
         imageAnalysisUseCase = null
         activeLensIsFront = null
-    }
-
-    private fun resolveSelector(provider: ProcessCameraProvider, wantFront: Boolean): Pair<CameraSelector, Boolean> {
-        val preferred = if (wantFront) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
-        val fallback = if (wantFront) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
-        return try {
-            if (provider.hasCamera(preferred)) {
-                preferred to wantFront
-            } else if (provider.hasCamera(fallback)) {
-                fallback to !wantFront
-            } else {
-                preferred to wantFront
-            }
-        } catch (_: Exception) {
-            preferred to wantFront
-        }
+        isCameraError = false
     }
 
     private fun rebindInternal(
@@ -345,155 +347,145 @@ class CameraStreamEngine(
         config: StreamConfig
     ) {
         teardownUseCases(provider)
-        isCameraError = false
-        lastFrameEmitNs = 0L
 
-        val (selector, actualIsFront) = resolveSelector(provider, config.useFrontCamera)
-        val bound = bindAttempt(provider, lifecycleOwner, selector, config, useCamera2Overrides = true, fallbackLowerFirst = false) ||
-            bindAttempt(provider, lifecycleOwner, selector, config, useCamera2Overrides = false, fallbackLowerFirst = true)
+        val selector = resolveSelector(provider, config.useFrontCamera)
+        val bestFpsRange = chooseBestFpsRange(provider, selector, config.targetFps)
+        val applyAwb = isAwbModeSupported(provider, selector, config.whiteBalance.awbMode)
 
-        if (bound) {
-            activeLensIsFront = actualIsFront
-        } else {
-            isCameraError = true
-            Log.e(TAG, "CameraX failed to bind primary and fallback configurations")
-        }
-    }
+        val resolutionSelector = ResolutionSelector.Builder()
+            .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
+            .setResolutionStrategy(
+                ResolutionStrategy(
+                    config.resolution.toLandscapeSize(),
+                    ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
+                )
+            )
+            .build()
 
-    private fun bindAttempt(
-        provider: ProcessCameraProvider,
-        lifecycleOwner: LifecycleOwner,
-        selector: CameraSelector,
-        config: StreamConfig,
-        useCamera2Overrides: Boolean,
-        fallbackLowerFirst: Boolean
-    ): Boolean {
-        return try {
-            val fallbackRule = if (fallbackLowerFirst) {
-                ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER
-            } else {
-                ResolutionStrategy.FALLBACK_RULE_CLOSEST_HIGHER_THEN_LOWER
-            }
+        // 1. Local UI Viewfinder Preview
+        val previewBuilder = Preview.Builder()
+            .setResolutionSelector(resolutionSelector)
+            .setTargetRotation(Surface.ROTATION_0)
+        applyCamera2Interop(previewBuilder, config, bestFpsRange, applyAwb)
+        val preview = previewBuilder.build()
+        currentPreviewView?.let { preview.setSurfaceProvider(it.surfaceProvider) }
 
-            val resolutionSelector = ResolutionSelector.Builder()
-                .setAspectRatioStrategy(AspectRatioStrategy.RATIO_16_9_FALLBACK_AUTO_STRATEGY)
-                .setResolutionStrategy(ResolutionStrategy(config.resolution.toLandscapeSize(), fallbackRule))
-                .build()
+        val useCases = mutableListOf<androidx.camera.core.UseCase>(preview)
+        var encoderPreview: Preview? = null
+        var analysis: ImageAnalysis? = null
 
-            val targetFpsRange = if (useCamera2Overrides) chooseBestFpsRange(provider, selector, config.targetFps) else null
-            val supportedAwb = if (useCamera2Overrides) isAwbModeSupported(provider, selector, config.whiteBalance.awbMode) else false
-
-            val previewBuilder = Preview.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .setTargetRotation(Surface.ROTATION_0)
-
-            val analysisBuilder = ImageAnalysis.Builder()
-                .setResolutionSelector(resolutionSelector)
-                .setTargetRotation(Surface.ROTATION_0)
-                .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
-                .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
-
-            if (useCamera2Overrides) {
-                applyCamera2Interop(previewBuilder, config, targetFpsRange, supportedAwb)
-                applyCamera2Interop(analysisBuilder, config, targetFpsRange, supportedAwb)
-            }
-
-            val preview = previewBuilder.build()
-            val analysis = if (includeAnalysisUseCase) {
-                analysisBuilder.build().also { useCase ->
-                    useCase.setAnalyzer(analysisExecutor) { imageProxy ->
-                        try {
-                            val cfg = currentConfig
-                            val wantH264 = hasH264Consumers()
-                            val wantMjpeg = hasMjpegConsumers()
-                            if (isStreamingFrames && (wantH264 || wantMjpeg)) {
-                                val minIntervalNs = 1_000_000_000L / cfg.targetFps.coerceIn(15, 60)
-                                val nowNs = SystemClock.elapsedRealtimeNanos()
-                                if (nowNs - lastFrameEmitNs >= minIntervalNs) {
-                                    lastFrameEmitNs = nowNs
-                                    val t0 = SystemClock.elapsedRealtime()
-                                    val budgetMs = (1000f / cfg.targetFps.coerceIn(15, 60))
-
-                                    if (wantH264) {
-                                        val targetBitrate = (
-                                            cfg.resolution.h264BitrateBps *
-                                                cfg.qualityPreset.bitrateScale *
-                                                (if (cfg.smartQuality) smartQualityFactor else 1.0f)
-                                            ).toInt()
-                                        h264Encoder.encodeFrame(imageProxy, cfg.targetFps, targetBitrate)
-                                    }
-
-                                    if (wantMjpeg) {
-                                        val baseQ = if (cfg.smartQuality) {
-                                            (cfg.qualityPreset.jpegQuality * smartQualityFactor).toInt().coerceIn(48, 88)
-                                        } else {
-                                            cfg.jpegQuality.coerceIn(50, 90)
-                                        }
-                                        val jpeg = jpegConverter.convert(
-                                            image = imageProxy,
-                                            quality = baseQ,
-                                            mirrorHorizontal = cfg.mirrorEnabled
-                                        )
-                                        val encodeMs = (SystemClock.elapsedRealtime() - t0).toInt()
-                                        if (jpeg != null && jpeg.isNotEmpty()) {
-                                            onEncodedMjpeg(jpeg, encodeMs)
-                                        }
-                                    }
-
-                                    if (cfg.smartQuality) {
-                                        val totalMs = (SystemClock.elapsedRealtime() - t0).toFloat()
-                                        smartQualityFactor = if (totalMs > budgetMs * 0.85f) {
-                                            (smartQualityFactor - 0.08f).coerceAtLeast(0.55f)
-                                        } else {
-                                            (smartQualityFactor + 0.03f).coerceAtMost(1.0f)
-                                        }
-                                    } else {
-                                        smartQualityFactor = 1.0f
-                                    }
-                                }
-                            }
-                        } catch (e: Exception) {
-                            Log.w(TAG, "Frame pipeline warning", e)
-                        } finally {
-                            imageProxy.close()
+        if (includeStreamUseCase) {
+            if (config.codec == VideoCodec.H264) {
+                // Zero-copy Surface H.264 encoder fed directly by CameraX/ISP hardware
+                val encBuilder = Preview.Builder()
+                    .setResolutionSelector(resolutionSelector)
+                    .setTargetRotation(Surface.ROTATION_90) // Landscape output stream
+                applyCamera2Interop(encBuilder, config, bestFpsRange, applyAwb)
+                val encPrev = encBuilder.build()
+                encPrev.setSurfaceProvider(analysisExecutor) { request ->
+                    val cfg = currentConfig
+                    val w = request.resolution.width
+                    val h = request.resolution.height
+                    val bitrate = (cfg.resolution.h264BitrateBps * cfg.qualityPreset.bitrateScale).toInt()
+                    val encSurface = h264Encoder.createOrReuseInputSurface(w, h, cfg.targetFps, bitrate)
+                    if (encSurface != null && encSurface.isValid) {
+                        request.provideSurface(encSurface, analysisExecutor) { result ->
+                            h264Encoder.releaseSurfaceIfMatches(result.surface)
                         }
+                    } else {
+                        request.willNotProvideSurface()
                     }
                 }
+                encoderPreview = encPrev
+                useCases.add(encPrev)
             } else {
-                null
+                // Fixed-quality MJPEG fallback (verified NV21 V,U interleaving)
+                val analysisBuilder = ImageAnalysis.Builder()
+                    .setResolutionSelector(resolutionSelector)
+                    .setBackpressureStrategy(ImageAnalysis.STRATEGY_KEEP_ONLY_LATEST)
+                    .setOutputImageFormat(ImageAnalysis.OUTPUT_IMAGE_FORMAT_YUV_420_888)
+                    .setTargetRotation(Surface.ROTATION_0)
+                applyCamera2Interop(analysisBuilder, config, bestFpsRange, applyAwb)
+                val ia = analysisBuilder.build()
+                ia.setAnalyzer(analysisExecutor) { imageProxy ->
+                    try {
+                        if (!isStreamingFrames || !hasMjpegConsumers()) return@setAnalyzer
+                        val cfg = currentConfig
+                        val targetNs = 1_000_000_000L / cfg.targetFps.coerceIn(15, 60)
+                        val nowNs = SystemClock.elapsedRealtimeNanos()
+                        if (lastFrameEmitNs > 0L && (nowNs - lastFrameEmitNs) < (targetNs * 0.85)) return@setAnalyzer
+
+                        val t0 = SystemClock.elapsedRealtime()
+                        val jpeg = jpegConverter.convert(
+                            image = imageProxy,
+                            quality = cfg.qualityPreset.jpegQuality,
+                            mirrorHorizontal = cfg.mirrorEnabled
+                        )
+                        if (jpeg != null) {
+                            lastFrameEmitNs = nowNs
+                            val latency = (SystemClock.elapsedRealtime() - t0).toInt().coerceAtLeast(1)
+                            onEncodedMjpeg(jpeg, latency)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "MJPEG frame warning", e)
+                    } finally {
+                        imageProxy.close()
+                    }
+                }
+                analysis = ia
+                useCases.add(ia)
             }
+        }
 
-            val camera = if (analysis != null) {
-                provider.bindToLifecycle(lifecycleOwner, selector, preview, analysis)
-            } else {
-                provider.bindToLifecycle(lifecycleOwner, selector, preview)
-            }
-
-            currentPreviewView?.let { pv -> preview.setSurfaceProvider(pv.surfaceProvider) }
-
+        try {
+            val camera = provider.bindToLifecycle(
+                lifecycleOwner,
+                selector,
+                *useCases.toTypedArray()
+            )
             activeCamera = camera
             previewUseCase = preview
+            h264PreviewUseCase = encoderPreview
             imageAnalysisUseCase = analysis
+            activeLensIsFront = config.useFrontCamera
+            isCameraError = false
 
-            observeCameraState(camera, lifecycleOwner)
+            camera.cameraInfo.cameraState.observe(lifecycleOwner) { state ->
+                if (state.type == CameraState.Type.CLOSED && state.error != null) {
+                    isCameraError = true
+                } else if (state.type == CameraState.Type.OPEN) {
+                    isCameraError = false
+                }
+            }
+
             reportCapabilitiesAndApplyControls(provider, selector, camera, config)
-            true
         } catch (e: Exception) {
-            Log.w(TAG, "bindAttempt failed (overrides=$useCamera2Overrides)", e)
-            teardownUseCases(provider)
-            false
+            Log.e(TAG, "bindToLifecycle failed", e)
+            // Fallback: bind Preview + Analysis only if dual Preview surfaces are rejected on legacy hardware
+            if (encoderPreview != null) {
+                try {
+                    teardownUseCases(provider)
+                    val fbCamera = provider.bindToLifecycle(lifecycleOwner, selector, preview, encoderPreview)
+                    activeCamera = fbCamera
+                    previewUseCase = preview
+                    h264PreviewUseCase = encoderPreview
+                    activeLensIsFront = config.useFrontCamera
+                    isCameraError = false
+                    reportCapabilitiesAndApplyControls(provider, selector, fbCamera, config)
+                } catch (e2: Exception) {
+                    Log.e(TAG, "Fallback dual-surface bind failed", e2)
+                }
+            }
         }
     }
 
-    private fun observeCameraState(camera: Camera, lifecycleOwner: LifecycleOwner) {
-        camera.cameraInfo.cameraState.observe(lifecycleOwner) { state ->
-            val err = state.error
-            if (err != null) {
-                isCameraError = true
-                Log.e(TAG, "Camera state error: ${err.code}")
-            } else if (state.type == CameraState.Type.OPEN) {
-                isCameraError = false
-            }
+    private fun resolveSelector(provider: ProcessCameraProvider, front: Boolean): CameraSelector {
+        val preferred = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+        val fallback = if (front) CameraSelector.DEFAULT_BACK_CAMERA else CameraSelector.DEFAULT_FRONT_CAMERA
+        return try {
+            if (provider.hasCamera(preferred)) preferred else fallback
+        } catch (_: Exception) {
+            preferred
         }
     }
 

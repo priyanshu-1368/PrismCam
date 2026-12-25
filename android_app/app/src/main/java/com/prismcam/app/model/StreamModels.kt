@@ -1,6 +1,7 @@
 package com.prismcam.app.model
 
 import android.hardware.camera2.CaptureRequest
+import android.os.Build
 import android.util.Size
 import androidx.compose.runtime.Immutable
 
@@ -115,10 +116,10 @@ enum class StreamResolution(
     val usbOnly: Boolean,
     val h264BitrateBps: Int
 ) {
-    HD_720("720p", 1280, 720, 75, false, 4_000_000),
-    FHD_1080("1080p", 1920, 1080, 78, false, 8_000_000),
-    QHD_1440("1440p", 2560, 1440, 78, true, 16_000_000),
-    UHD_4K("4K", 3840, 2160, 78, true, 28_000_000);
+    HD_720("720p", 1280, 720, 88, false, 6_000_000),
+    FHD_1080("1080p", 1920, 1080, 88, false, 12_000_000),
+    QHD_1440("1440p", 2560, 1440, 88, true, 22_000_000),
+    UHD_4K("4K", 3840, 2160, 88, true, 32_000_000);
 
     fun toLandscapeSize(): Size = Size(width, height)
 }
@@ -128,10 +129,11 @@ enum class VideoCodec(val label: String, val wireName: String) {
     MJPEG("MJPEG (Universal)", "MJPEG")
 }
 
+// Static crisp quality presets (NEVER adaptive throttling)
 enum class QualityPreset(val label: String, val bitrateScale: Float, val jpegQuality: Int) {
-    LOW("Low", 0.6f, 62),
-    BALANCED("Balanced", 1.0f, 76),
-    ULTRA("Ultra", 1.45f, 84)
+    STANDARD("Standard", 0.85f, 82),
+    HIGH("High", 1.0f, 88),
+    ULTRA("Ultra", 1.25f, 92)
 }
 
 enum class FocusMode(val label: String) {
@@ -153,9 +155,8 @@ data class StreamConfig(
     val resolution: StreamResolution = StreamResolution.FHD_1080,
     val targetFps: Int = 60,
     val codec: VideoCodec = VideoCodec.H264,
-    val smartQuality: Boolean = true,
-    val qualityPreset: QualityPreset = QualityPreset.BALANCED,
-    val jpegQuality: Int = 76,
+    val qualityPreset: QualityPreset = QualityPreset.HIGH,
+    val jpegQuality: Int = 88,
     val port: Int = 4747,
     val landscapeLock: Boolean = false,
     val useFrontCamera: Boolean = false,
@@ -187,6 +188,7 @@ data class ExposureRangeInfo(
 
 @Immutable
 data class StreamTelemetry(
+    val deviceModel: String = "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}",
     val isStreaming: Boolean = false,
     val isTestCameraActive: Boolean = false,
     val isCameraActive: Boolean = false,
@@ -203,7 +205,7 @@ data class StreamTelemetry(
     val isCharging: Boolean = false,
     val temperatureC: Float = 28.0f,
     val hasTorch: Boolean = true,
-    val minFocusDistance: Float = 0f, // > 0 means hardware supports manual focus
+    val minFocusDistance: Float = 0f,
     val minZoomRatio: Float = 1.0f,
     val maxZoomRatio: Float = 4.0f,
     val supportedResolutions: Set<StreamResolution> = setOf(StreamResolution.HD_720, StreamResolution.FHD_1080),

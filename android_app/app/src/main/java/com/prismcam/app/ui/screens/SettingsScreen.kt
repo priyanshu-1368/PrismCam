@@ -60,7 +60,6 @@ fun SettingsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .background(palette.bg)
             .statusBarsPadding()
             .navigationBarsPadding()
             .verticalScroll(rememberScrollState())
@@ -69,7 +68,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-        Text("PrismCam v2.5 • Pro Controls, Codecs & Themes", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+        Text("PrismCam v3.0 • Swipe right for Hub", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
 
         // 1. Video & Stream
         BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
@@ -139,13 +138,8 @@ fun SettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
-            SettingsToggleRow(
-                title = "Smart Quality",
-                subtitle = "Adapts bitrate/JPEG quality dynamically to hold smooth FPS",
-                checked = config.smartQuality,
-                onCheckedChange = { v -> onUpdateConfig { it.copy(smartQuality = v) } }
-            )
-            Spacer(modifier = Modifier.height(10.dp))
+            Text("Quality Profile", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+            Spacer(modifier = Modifier.height(6.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 QualityPreset.entries.forEach { preset ->
                     SelectablePillButton(
@@ -311,7 +305,7 @@ fun SettingsScreen(
             )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "PrismCam v2.5 • Android 8–17 compatible • Zero cloud relay",
+                text = "PrismCam v3.0 • Android 8–17 compatible • Zero cloud relay",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary
             )
