@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outer lens ring -->
+    <path
+        android:fillColor="#00000000"
+        android:pathData="M54,30 A24,24 0 1,1 53.99,30 Z"
+        android:strokeWidth="3.5"
+        android:strokeColor="#F8FAFC" />
+    <!-- Prism aperture blades -->
+    <path
+        android:fillColor="#A3E635"
+        android:pathData="M54,39 L67,54 L54,69 L41,54 Z" />
+    <!-- Inner shutter core -->
+    <path
+        android:fillColor="#0B0D0C"
+        android:pathData="M54,48 A6,6 0 1,1 53.99,48 Z" />
+    <!-- Live highlight dot -->
+    <path
+        android:fillColor="#EF4444"
+        android:pathData="M73,33 A3.5,3.5 0 1,1 72.99,33 Z" />
+</vector>

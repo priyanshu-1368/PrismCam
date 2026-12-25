@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PrismCam</string>
+    <string name="service_channel_name">PrismCam Streaming</string>
+    <string name="service_channel_desc">Persistent notification while streaming webcam video to your PC</string>
+</resources>

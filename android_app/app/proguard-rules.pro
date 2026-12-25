@@ -1,0 +1,3 @@
+-keep class com.prismcam.app.** { *; }
+-dontwarn com.google.zxing.**
+-keep class androidx.camera.** { *; }

@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="obsidian_bg">#FF0B0D0C</color>
+    <color name="bento_surface">#FF161918</color>
+    <color name="bento_border">#FF262B29</color>
+    <color name="lime_accent">#FFA3E635</color>
+    <color name="live_red">#FFEF4444</color>
+    <color name="text_primary">#FFF8FAFC</color>
+    <color name="text_secondary">#FF94A3B8</color>
+</resources>
