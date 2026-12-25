@@ -3,8 +3,6 @@ package com.prismcam.app.ui.screens
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.view.ViewGroup
-import androidx.camera.view.PreviewView
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -22,7 +20,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -36,20 +33,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.BatterySaver
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.Devices
-import androidx.compose.material.icons.rounded.Fullscreen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,31 +56,22 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.viewinterop.AndroidView
 import com.prismcam.app.model.ConnectionMode
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.ui.components.BentoCard
 import com.prismcam.app.ui.components.CodecBadge
-import com.prismcam.app.ui.components.GlassPill
 import com.prismcam.app.ui.theme.BentoBorder
 import com.prismcam.app.ui.theme.BentoControlInactive
-import com.prismcam.app.ui.theme.GlassBorder
-import com.prismcam.app.ui.theme.GlassOverlay
 import com.prismcam.app.ui.theme.LimeAccent
-import com.prismcam.app.ui.theme.LiveRed
 import com.prismcam.app.ui.theme.ObsidianBg
 import com.prismcam.app.ui.theme.TextPrimary
 import com.prismcam.app.ui.theme.TextSecondary
@@ -91,17 +79,18 @@ import com.prismcam.app.ui.theme.tabular
 import com.prismcam.app.util.QrCodeGenerator
 import kotlinx.coroutines.delay
 
+/**
+ * Battery-first default home screen.
+ * CameraX stays 100% UNBOUND while waiting for a PC connection (green camera indicator OFF).
+ */
 @Composable
 fun HubScreen(
     config: StreamConfig,
     telemetry: StreamTelemetry,
-    onAttachPreview: (PreviewView) -> Unit,
-    onDetachPreview: (PreviewView) -> Unit,
-    onLifecycleResume: (PreviewView?) -> Unit,
     onConnectionModeChanged: (ConnectionMode) -> Unit,
     onToggleMicMute: () -> Unit,
     onRefreshIp: () -> Unit,
-    onOpenFullCamera: () -> Unit,
+    onTestCamera: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
@@ -114,8 +103,6 @@ fun HubScreen(
 
     var copied by remember { mutableStateOf(false) }
     var copiedAdb by remember { mutableStateOf(false) }
-    var hubPreviewRef by remember { mutableStateOf<PreviewView?>(null) }
-    val lifecycleOwner = LocalLifecycleOwner.current
 
     LaunchedEffect(copied) {
         if (copied) {
@@ -127,19 +114,6 @@ fun HubScreen(
         if (copiedAdb) {
             delay(1800L)
             copiedAdb = false
-        }
-    }
-
-    DisposableEffect(lifecycleOwner) {
-        val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                onLifecycleResume(hubPreviewRef)
-            }
-        }
-        lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(observer)
-            hubPreviewRef?.let { onDetachPreview(it) }
         }
     }
 
@@ -191,119 +165,13 @@ fun HubScreen(
             }
         }
 
-        // Mini Live Preview Card (20dp rounded corners, Sentry-inspired)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(20.dp))
-                .border(1.dp, BentoBorder, RoundedCornerShape(20.dp))
-                .background(Color.Black)
-        ) {
-            AndroidView(
-                factory = { ctx ->
-                    PreviewView(ctx).apply {
-                        layoutParams = ViewGroup.LayoutParams(
-                            ViewGroup.LayoutParams.MATCH_PARENT,
-                            ViewGroup.LayoutParams.MATCH_PARENT
-                        )
-                        implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                        scaleType = PreviewView.ScaleType.FILL_CENTER
-                        hubPreviewRef = this
-                        onAttachPreview(this)
-                    }
-                },
-                update = { pv ->
-                    pv.scaleX = if (config.mirrorEnabled) -1f else 1f
-                    if (hubPreviewRef !== pv) {
-                        hubPreviewRef = pv
-                        onAttachPreview(pv)
-                    }
-                },
-                modifier = Modifier.fillMaxSize()
-            )
-
-            // Bottom subtle vignette
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp)
-                    .align(Alignment.BottomCenter)
-                    .background(
-                        Brush.verticalGradient(listOf(Color.Transparent, Color(0xBB0B0D0C)))
-                    )
-            )
-
-            // Pulsing Live Badge (top-right)
-            val pulse = rememberInfiniteTransition(label = "liveDot")
-            val dotAlpha by pulse.animateFloat(
-                initialValue = 1f,
-                targetValue = if (telemetry.isStreaming) 0.35f else 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(750, easing = FastOutSlowInEasing),
-                    repeatMode = RepeatMode.Reverse
-                ),
-                label = "dotAlpha"
-            )
-
-            GlassPill(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(12.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .alpha(dotAlpha)
-                            .clip(CircleShape)
-                            .background(if (telemetry.isStreaming) LiveRed else Color(0xFF64748B))
-                    )
-                    Text(
-                        text = if (telemetry.isStreaming) "Live" else "Preview",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = TextPrimary
-                    )
-                }
-            }
-
-            // Bottom-left resolution & FPS badge
-            GlassPill(
-                modifier = Modifier
-                    .align(Alignment.BottomStart)
-                    .padding(12.dp),
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 5.dp)
-            ) {
-                Text(
-                    text = "${config.resolution.label} • ${if (telemetry.isStreaming) telemetry.activeFps else config.targetFps} FPS",
-                    style = MaterialTheme.typography.labelMedium.tabular(),
-                    color = TextPrimary
-                )
-            }
-
-            // Bottom-right quick actions (Mic Mute + Expand Fullscreen)
-            Row(
-                modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(12.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                MiniPreviewActionButton(
-                    icon = if (config.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    active = !config.micMuted,
-                    onClick = onToggleMicMute
-                )
-                MiniPreviewActionButton(
-                    icon = Icons.Rounded.Fullscreen,
-                    active = false,
-                    onClick = onOpenFullCamera
-                )
-            }
-        }
+        // Minimal Battery-First Standby Status Card (NO live camera bound!)
+        StandbyStatusCard(
+            config = config,
+            telemetry = telemetry,
+            onToggleMicMute = onToggleMicMute,
+            onTestCamera = onTestCamera
+        )
 
         // Connection Mode Segmented Bar
         Row(
@@ -409,7 +277,7 @@ fun HubScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "Scan QR or paste into PC client / browser",
+                        text = "Connect from PrismCam PC Client or browser. Camera auto-starts on connect.",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -468,7 +336,6 @@ fun HubScreen(
                 }
             }
 
-            // USB ADB Forwarding Helper
             if (config.connectionMode == ConnectionMode.USB_ADB) {
                 Spacer(modifier = Modifier.height(14.dp))
                 val adbCmd = "adb forward tcp:${config.port} tcp:${config.port}"
@@ -548,7 +415,7 @@ fun HubScreen(
                                     .background(if (isConnected) LimeAccent else Color(0xFF64748B))
                             )
                             Text(
-                                text = if (isConnected) "Connected" else "Waiting for PC...",
+                                text = if (isConnected) "PC Connected" else "Waiting for PC...",
                                 style = MaterialTheme.typography.titleMedium
                             )
                         }
@@ -557,7 +424,7 @@ fun HubScreen(
                             text = if (isConnected) {
                                 "Client: ${telemetry.lastClientIp ?: "Active"} • ${telemetry.connectedClients} stream(s)"
                             } else {
-                                "Server listening on port ${config.port}"
+                                "HTTP listener active on port ${config.port} (camera idle)"
                             },
                             style = MaterialTheme.typography.bodySmall.tabular(),
                             color = TextSecondary
@@ -567,7 +434,7 @@ fun HubScreen(
 
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
-                        text = if (isConnected || telemetry.isStreaming) "${telemetry.activeFps} FPS" else "-- FPS",
+                        text = if (isConnected) "${telemetry.activeFps} FPS" else "0 FPS",
                         style = MaterialTheme.typography.titleMedium.tabular(),
                         color = if (isConnected) LimeAccent else TextSecondary
                     )
@@ -583,26 +450,136 @@ fun HubScreen(
 }
 
 @Composable
-private fun MiniPreviewActionButton(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
-    active: Boolean,
-    onClick: () -> Unit
+private fun StandbyStatusCard(
+    config: StreamConfig,
+    telemetry: StreamTelemetry,
+    onToggleMicMute: () -> Unit,
+    onTestCamera: () -> Unit
 ) {
-    Box(
-        modifier = Modifier
-            .size(34.dp)
-            .clip(CircleShape)
-            .background(if (active) Color(0xCC161918) else GlassOverlay)
-            .border(1.dp, if (active) LimeAccent else GlassBorder, CircleShape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
+    val pulse = rememberInfiniteTransition(label = "standbyPulse")
+    val dotAlpha by pulse.animateFloat(
+        initialValue = 1f,
+        targetValue = 0.35f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "standbyDotAlpha"
+    )
+
+    BentoCard(
+        modifier = Modifier.fillMaxWidth(),
+        contentPadding = PaddingValues(18.dp)
     ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = null,
-            tint = if (active) LimeAccent else TextPrimary,
-            modifier = Modifier.size(17.dp)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(9.dp)
+                        .alpha(dotAlpha)
+                        .clip(CircleShape)
+                        .background(if (telemetry.isServerRunning) LimeAccent else Color(0xFF64748B))
+                )
+                Text(
+                    text = if (telemetry.isServerRunning) "Ready • Waiting for PC" else "Starting listener...",
+                    style = MaterialTheme.typography.titleMedium
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0x1FA3E635))
+                    .border(1.dp, Color(0x4DA3E635), RoundedCornerShape(10.dp))
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.BatterySaver,
+                    contentDescription = null,
+                    tint = LimeAccent,
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = "SENSOR OFF",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = LimeAccent
+                )
+            }
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        Text(
+            text = "${config.resolution.label} • ${config.targetFps} FPS • MJPEG  |  Battery ${telemetry.batteryPercent}%",
+            style = MaterialTheme.typography.bodySmall.tabular(),
+            color = TextSecondary
         )
+
+        Spacer(modifier = Modifier.height(16.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Mic Mute Toggle Pill
+            Row(
+                modifier = Modifier
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(BentoControlInactive)
+                    .border(1.dp, if (config.micMuted) BentoBorder else Color(0x66A3E635), RoundedCornerShape(14.dp))
+                    .clickable(onClick = onToggleMicMute)
+                    .padding(horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(
+                    imageVector = if (config.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                    contentDescription = "Toggle microphone",
+                    tint = if (config.micMuted) TextSecondary else LimeAccent,
+                    modifier = Modifier.size(18.dp)
+                )
+                Text(
+                    text = if (config.micMuted) "Mic Off" else "Mic Ready",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (config.micMuted) TextSecondary else TextPrimary
+                )
+            }
+
+            // Optional Test Camera Button (binds preview-only temporarily)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(42.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(LimeAccent)
+                    .clickable(onClick = onTestCamera),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Videocam,
+                    contentDescription = null,
+                    tint = ObsidianBg,
+                    modifier = Modifier.size(18.dp)
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = "Test Camera",
+                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                    color = ObsidianBg
+                )
+            }
+        }
     }
 }
 

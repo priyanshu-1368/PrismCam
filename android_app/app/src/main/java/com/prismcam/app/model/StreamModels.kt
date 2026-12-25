@@ -2,10 +2,11 @@ package com.prismcam.app.model
 
 import android.hardware.camera2.CaptureRequest
 import android.util.Size
+import androidx.compose.runtime.Immutable
 
 enum class AppTab(val label: String) {
-    CAMERA("Camera"),
     HUB("Hub"),
+    CAMERA("Camera"),
     SETTINGS("Settings")
 }
 
@@ -34,6 +35,7 @@ enum class WhiteBalancePreset(val label: String, val awbMode: Int) {
     COOL("Cool", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT)
 }
 
+@Immutable
 data class StreamConfig(
     val resolution: StreamResolution = StreamResolution.FHD_1080,
     val targetFps: Int = 60,
@@ -41,7 +43,7 @@ data class StreamConfig(
     val port: Int = 4747,
     val useFrontCamera: Boolean = false,
     val torchEnabled: Boolean = false,
-    val gridEnabled: Boolean = true,
+    val gridEnabled: Boolean = false,
     val mirrorEnabled: Boolean = false,
     val oledSaverEnabled: Boolean = false,
     val micMuted: Boolean = false,
@@ -53,14 +55,18 @@ data class StreamConfig(
     val connectionMode: ConnectionMode = ConnectionMode.WIFI_LAN
 )
 
+@Immutable
 data class ExposureRangeInfo(
     val minEv: Float = -2.0f,
     val maxEv: Float = 2.0f,
     val stepEv: Float = 0.1f
 )
 
+@Immutable
 data class StreamTelemetry(
     val isStreaming: Boolean = false,
+    val isTestCameraActive: Boolean = false,
+    val isCameraActive: Boolean = false,
     val isServerRunning: Boolean = false,
     val activeFps: Int = 0,
     val bitrateMbps: Float = 0f,
@@ -74,7 +80,7 @@ data class StreamTelemetry(
     val audioLevel: Float = 0f,
     val waveformBars: List<Float> = List(24) { 0.08f },
     val exposureRange: ExposureRangeInfo = ExposureRangeInfo(),
-    val statusMessage: String = "STANDBY"
+    val statusMessage: String = "WAITING"
 ) {
     fun streamUrl(port: Int, mode: ConnectionMode): String {
         val host = if (mode == ConnectionMode.USB_ADB) "127.0.0.1" else localIp
@@ -82,6 +88,7 @@ data class StreamTelemetry(
     }
 }
 
+@Immutable
 data class FocusReticleState(
     val x: Float = 0f,
     val y: Float = 0f,

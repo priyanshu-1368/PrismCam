@@ -57,14 +57,12 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
-import kotlinx.coroutines.flow.MutableStateFlow
 import com.prismcam.app.model.AppTab
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.service.PrismCamService
 import com.prismcam.app.ui.components.BentoCard
 import com.prismcam.app.ui.components.FloatingNavDock
-import com.prismcam.app.ui.components.ProControlsSheet
 import com.prismcam.app.ui.screens.HubScreen
 import com.prismcam.app.ui.screens.SettingsScreen
 import com.prismcam.app.ui.screens.ViewfinderScreen
@@ -72,6 +70,7 @@ import com.prismcam.app.ui.theme.LimeAccent
 import com.prismcam.app.ui.theme.ObsidianBg
 import com.prismcam.app.ui.theme.PrismCamTheme
 import com.prismcam.app.ui.theme.TextSecondary
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
@@ -138,9 +137,10 @@ private fun PrismCamRoot(
     onKeepScreenAwake: (Boolean) -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
-    var selectedTab by remember { mutableStateOf(AppTab.CAMERA) }
-    var showProSheet by remember { mutableStateOf(false) }
+    // Battery-first: always launch on Hub (camera sensor 100% OFF until PC connects)
+    var selectedTab by remember { mutableStateOf(AppTab.HUB) }
     var activePreviewView by remember { mutableStateOf<PreviewView?>(null) }
+    var previousStreamingState by remember { mutableStateOf(false) }
 
     val requiredPermissions = remember {
         buildList {
@@ -184,17 +184,34 @@ private fun PrismCamRoot(
     val config by configFlow.collectAsState()
     val telemetry by telemetryFlow.collectAsState()
 
-    // Ensure camera binds the instant service connects or camera permission is granted
-    LaunchedEffect(service, hasCameraPermission, activePreviewView) {
+    // Smart Auto-Flow:
+    //  - PC connects (false -> true): auto-switch to fullscreen live camera viewfinder
+    //  - PC disconnects (true -> false): auto-return cleanly to battery-saving Hub screen
+    LaunchedEffect(telemetry.isStreaming) {
+        if (telemetry.isStreaming && !previousStreamingState) {
+            selectedTab = AppTab.CAMERA
+        } else if (!telemetry.isStreaming && previousStreamingState) {
+            service?.updateConfig { it.copy(oledSaverEnabled = false) }
+            selectedTab = AppTab.HUB
+        }
+        previousStreamingState = telemetry.isStreaming
+    }
+
+    // Bind preview view as soon as service connects while on Camera tab
+    LaunchedEffect(service, selectedTab, activePreviewView) {
         val svc = service ?: return@LaunchedEffect
-        if (!hasCameraPermission) return@LaunchedEffect
-        activePreviewView?.let { pv ->
-            svc.ensureCameraBound(pv)
+        if (selectedTab == AppTab.CAMERA) {
+            activePreviewView?.let { pv ->
+                svc.attachPreviewView(pv, forceRefreshSurface = true)
+            }
         }
     }
 
-    LaunchedEffect(telemetry.isStreaming, config.oledSaverEnabled) {
-        onKeepScreenAwake(telemetry.isStreaming || config.oledSaverEnabled)
+    // Keep screen awake ONLY while actively streaming or testing camera / OLED saver
+    LaunchedEffect(telemetry.isStreaming, telemetry.isTestCameraActive, config.oledSaverEnabled) {
+        onKeepScreenAwake(
+            telemetry.isStreaming || telemetry.isTestCameraActive || config.oledSaverEnabled
+        )
     }
 
     DisposableEffect(Unit) {
@@ -219,13 +236,31 @@ private fun PrismCamRoot(
             modifier = Modifier.fillMaxSize()
         ) { tab ->
             when (tab) {
+                AppTab.HUB -> {
+                    HubScreen(
+                        config = config,
+                        telemetry = telemetry,
+                        onConnectionModeChanged = { mode ->
+                            service?.updateConfig { it.copy(connectionMode = mode) }
+                        },
+                        onToggleMicMute = {
+                            service?.updateConfig { it.copy(micMuted = !it.micMuted) }
+                        },
+                        onRefreshIp = { service?.refreshNetworkIp() },
+                        onTestCamera = {
+                            service?.startTestCamera()
+                            selectedTab = AppTab.CAMERA
+                        }
+                    )
+                }
+
                 AppTab.CAMERA -> {
                     ViewfinderScreen(
                         config = config,
                         telemetry = telemetry,
                         onAttachPreview = { pv ->
                             activePreviewView = pv
-                            service?.ensureCameraBound(pv)
+                            service?.attachPreviewView(pv, forceRefreshSurface = true)
                         },
                         onDetachPreview = { pv ->
                             if (activePreviewView === pv) {
@@ -239,10 +274,14 @@ private fun PrismCamRoot(
                             }
                             service?.onUiResume(pv ?: activePreviewView)
                         },
-                        onLifecyclePause = { service?.onUiPause() },
                         onLifecycleStop = { service?.onUiStop() },
-                        onTapToFocus = { x, y -> service?.tapToFocus(x, y) },
-                        onToggleStream = { service?.toggleStreaming() },
+                        onBackToHub = {
+                            service?.updateConfig { it.copy(oledSaverEnabled = false) }
+                            if (!telemetry.isStreaming) {
+                                service?.stopTestCamera()
+                            }
+                            selectedTab = AppTab.HUB
+                        },
                         onToggleTorch = {
                             service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) }
                         },
@@ -266,40 +305,7 @@ private fun PrismCamRoot(
                         },
                         onExposureChange = { ev ->
                             service?.updateConfig { it.copy(exposureEv = ev) }
-                        },
-                        onOpenHub = { selectedTab = AppTab.HUB },
-                        onOpenProControls = { showProSheet = true }
-                    )
-                }
-
-                AppTab.HUB -> {
-                    HubScreen(
-                        config = config,
-                        telemetry = telemetry,
-                        onAttachPreview = { pv ->
-                            activePreviewView = pv
-                            service?.ensureCameraBound(pv)
-                        },
-                        onDetachPreview = { pv ->
-                            if (activePreviewView === pv) {
-                                activePreviewView = null
-                            }
-                            service?.detachPreviewView(pv)
-                        },
-                        onLifecycleResume = { pv ->
-                            if (pv != null) {
-                                activePreviewView = pv
-                            }
-                            service?.onUiResume(pv ?: activePreviewView)
-                        },
-                        onConnectionModeChanged = { mode ->
-                            service?.updateConfig { it.copy(connectionMode = mode) }
-                        },
-                        onToggleMicMute = {
-                            service?.updateConfig { it.copy(micMuted = !it.micMuted) }
-                        },
-                        onRefreshIp = { service?.refreshNetworkIp() },
-                        onOpenFullCamera = { selectedTab = AppTab.CAMERA }
+                        }
                     )
                 }
 
@@ -331,11 +337,8 @@ private fun PrismCamRoot(
             }
         }
 
-        // Floating Bottom Navigation Dock (auto-hideable in full-screen stream mode)
-        val shouldShowDock = !(selectedTab == AppTab.CAMERA &&
-            telemetry.isStreaming &&
-            config.autoHideDockOnStream) &&
-            !config.oledSaverEnabled
+        // Hide bottom navigation dock completely in fullscreen Camera mode (zero duplicate nav)
+        val shouldShowDock = selectedTab != AppTab.CAMERA
 
         AnimatedVisibility(
             visible = shouldShowDock,
@@ -348,35 +351,11 @@ private fun PrismCamRoot(
         ) {
             FloatingNavDock(
                 selectedTab = selectedTab,
-                onTabSelected = { selectedTab = it }
-            )
-        }
-
-        // Pro Controls Modal Bottom Sheet
-        if (showProSheet) {
-            ProControlsSheet(
-                config = config,
-                telemetry = telemetry,
-                onDismiss = { showProSheet = false },
-                onResolutionSelected = { res ->
-                    service?.updateConfig {
-                        it.copy(resolution = res, jpegQuality = res.defaultQuality)
+                onTabSelected = { target ->
+                    if (selectedTab == AppTab.CAMERA && !telemetry.isStreaming) {
+                        service?.stopTestCamera()
                     }
-                },
-                onTargetFpsSelected = { fps ->
-                    service?.updateConfig { it.copy(targetFps = fps) }
-                },
-                onWhiteBalanceSelected = { wb ->
-                    service?.updateConfig { it.copy(whiteBalance = wb) }
-                },
-                onFocusLockChanged = { locked ->
-                    service?.updateConfig { it.copy(focusLocked = locked) }
-                },
-                onExposureLockChanged = { locked ->
-                    service?.updateConfig { it.copy(exposureLocked = locked) }
-                },
-                onMicMutedChanged = { muted ->
-                    service?.updateConfig { it.copy(micMuted = muted) }
+                    selectedTab = target
                 }
             )
         }
@@ -422,7 +401,7 @@ private fun PermissionRequiredCard(
                     style = MaterialTheme.typography.headlineSmall
                 )
                 Text(
-                    text = "Camera and Microphone access are required to stream low-latency video and live audio telemetry to your PC.",
+                    text = "Camera and Microphone access are required when your PC connects to PrismCam.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = TextSecondary,
                     textAlign = TextAlign.Center

@@ -3,17 +3,9 @@ package com.prismcam.app.ui.screens
 import android.view.ViewGroup
 import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -30,7 +22,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -38,18 +29,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.BatteryChargingFull
 import androidx.compose.material.icons.rounded.BatteryFull
 import androidx.compose.material.icons.rounded.Cameraswitch
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.Exposure
 import androidx.compose.material.icons.rounded.FlashOff
 import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.GridOff
 import androidx.compose.material.icons.rounded.GridOn
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Stop
-import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -58,31 +48,26 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.scale
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.layout.onSizeChanged
-import androidx.compose.ui.platform.LocalDensity
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.IntOffset
-import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
-import com.prismcam.app.model.FocusReticleState
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.ui.components.ExposureSlider
@@ -96,8 +81,14 @@ import com.prismcam.app.ui.theme.TextPrimary
 import com.prismcam.app.ui.theme.TextSecondary
 import com.prismcam.app.ui.theme.tabular
 import kotlinx.coroutines.delay
-import kotlin.math.roundToInt
 
+/**
+ * Pure fullscreen YouTube-style live camera viewfinder.
+ * - Default: 100% clean camera feed with all controls hidden (only tiny 10% opacity live dot).
+ * - Single tap anywhere: toggles translucent dark controls on/off.
+ * - Auto-hides controls after 3.5 seconds of inactivity (reset on every control interaction).
+ * - No shutter/capture button, no duplicate navigation dock, no permanent EV bar.
+ */
 @Composable
 fun ViewfinderScreen(
     config: StreamConfig,
@@ -105,40 +96,35 @@ fun ViewfinderScreen(
     onAttachPreview: (PreviewView) -> Unit,
     onDetachPreview: (PreviewView) -> Unit,
     onLifecycleResume: (PreviewView?) -> Unit,
-    onLifecyclePause: () -> Unit,
     onLifecycleStop: () -> Unit,
-    onTapToFocus: (Float, Float) -> Unit,
-    onToggleStream: () -> Unit,
+    onBackToHub: () -> Unit,
     onToggleTorch: () -> Unit,
     onFlipCamera: () -> Unit,
     onToggleGrid: () -> Unit,
     onToggleMirror: () -> Unit,
     onToggleOledSaver: () -> Unit,
     onExposureChange: (Float) -> Unit,
-    onOpenHub: () -> Unit,
-    onOpenProControls: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
-    var focusReticle by remember { mutableStateOf(FocusReticleState()) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
-
+    var controlsVisible by remember { mutableStateOf(telemetry.isTestCameraActive) }
+    var evExpanded by remember { mutableStateOf(false) }
+    var interactionTick by remember { mutableIntStateOf(0) }
     val lifecycleOwner = LocalLifecycleOwner.current
 
-    // Auto-hide tap-to-focus reticle after 1.6s
-    LaunchedEffect(focusReticle.timestamp) {
-        if (focusReticle.visible) {
-            delay(1600L)
-            focusReticle = focusReticle.copy(visible = false)
+    // Auto-hide controls after 3.5s of inactivity
+    LaunchedEffect(controlsVisible, interactionTick, config.oledSaverEnabled) {
+        if (controlsVisible && !config.oledSaverEnabled) {
+            delay(3500L)
+            controlsVisible = false
+            evExpanded = false
         }
     }
 
-    // Properly handle ON_RESUME, ON_PAUSE, ON_STOP so PreviewView never goes black
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
                 Lifecycle.Event.ON_RESUME -> onLifecycleResume(previewViewRef)
-                Lifecycle.Event.ON_PAUSE -> onLifecyclePause()
                 Lifecycle.Event.ON_STOP -> onLifecycleStop()
                 else -> Unit
             }
@@ -150,340 +136,359 @@ fun ViewfinderScreen(
         }
     }
 
+    fun registerInteraction() {
+        interactionTick++
+    }
+
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(ObsidianBg)
-            .onSizeChanged { containerSize = it }
+            .background(Color.Black)
     ) {
-        // 1. Full-Bleed CameraX Preview
-        AndroidView(
-            factory = { ctx ->
-                PreviewView(ctx).apply {
-                    layoutParams = ViewGroup.LayoutParams(
-                        ViewGroup.LayoutParams.MATCH_PARENT,
-                        ViewGroup.LayoutParams.MATCH_PARENT
-                    )
-                    implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                    scaleType = PreviewView.ScaleType.FILL_CENTER
-                    previewViewRef = this
-                    onAttachPreview(this)
+        // 1. Stable PreviewView outside recomposing HUD scopes (zero jitter)
+        StableCameraPreview(
+            mirrorEnabled = config.mirrorEnabled,
+            onPreviewCreated = { pv ->
+                previewViewRef = pv
+                onAttachPreview(pv)
+            },
+            onSingleTap = {
+                if (config.oledSaverEnabled) return@StableCameraPreview
+                if (controlsVisible) {
+                    controlsVisible = false
+                    evExpanded = false
+                } else {
+                    controlsVisible = true
+                    registerInteraction()
                 }
             },
-            update = { pv ->
-                pv.scaleX = if (config.mirrorEnabled) -1f else 1f
-                if (previewViewRef !== pv) {
-                    previewViewRef = pv
-                    onAttachPreview(pv)
-                }
-            },
-            modifier = Modifier
-                .fillMaxSize()
-                .pointerInput(containerSize) {
-                    detectTapGestures { offset ->
-                        val w = containerSize.width.coerceAtLeast(1).toFloat()
-                        val h = containerSize.height.coerceAtLeast(1).toFloat()
-                        focusReticle = FocusReticleState(
-                            x = offset.x,
-                            y = offset.y,
-                            visible = true,
-                            timestamp = System.currentTimeMillis()
-                        )
-                        onTapToFocus(offset.x / w, offset.y / h)
-                    }
-                }
+            modifier = Modifier.fillMaxSize()
         )
 
-        // Subtle top & bottom gradient scrims for flagship readability
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(140.dp)
-                .align(Alignment.TopCenter)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color(0xB80B0D0C), Color.Transparent)
-                    )
-                )
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(280.dp)
-                .align(Alignment.BottomCenter)
-                .background(
-                    Brush.verticalGradient(
-                        listOf(Color.Transparent, Color(0xCC0B0D0C), Color(0xF50B0D0C))
-                    )
-                )
-        )
-
-        // 2. Toggleable Rule-of-Thirds Grid Overlay
-        if (config.gridEnabled) {
+        // 2. Optional Rule-of-Thirds Grid (only when enabled)
+        if (config.gridEnabled && !config.oledSaverEnabled) {
             RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
         }
 
-        // 3. Static Subtle Center Reticle + Animated Tap-to-Focus Crosshair
-        if (config.gridEnabled) {
-            CenterCrosshair(
-                color = Color(0x55FFFFFF),
-                modifier = Modifier.align(Alignment.Center)
-            )
-        }
-
-        val density = LocalDensity.current
-        AnimatedVisibility(
-            visible = focusReticle.visible,
-            enter = fadeIn(tween(150)) + scaleIn(
-                initialScale = 1.35f,
-                animationSpec = spring(dampingRatio = 0.65f, stiffness = 420f)
-            ),
-            exit = fadeOut(tween(260)) + scaleOut(targetScale = 0.9f),
-            modifier = Modifier.offset {
-                val halfPx = with(density) { 42.dp.roundToPx() }
-                IntOffset(
-                    x = (focusReticle.x - halfPx).roundToInt(),
-                    y = (focusReticle.y - halfPx).roundToInt()
-                )
-            }
-        ) {
-            FocusBracketReticle()
-        }
-
-        // 4. Top Status Pill (Glassmorphic)
-        TopStatusBar(
-            config = config,
-            telemetry = telemetry,
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .padding(top = 14.dp, start = 14.dp, end = 14.dp)
-        )
-
-        // 5. Right Floating Vertical Tool Rail (Glassmorphic Capsule)
-        RightToolRail(
-            config = config,
-            hasTorch = telemetry.hasTorch && !config.useFrontCamera,
-            onToggleTorch = onToggleTorch,
-            onFlipCamera = onFlipCamera,
-            onToggleGrid = onToggleGrid,
-            onToggleMirror = onToggleMirror,
-            onToggleOledSaver = onToggleOledSaver,
-            modifier = Modifier
-                .align(Alignment.CenterEnd)
-                .padding(end = 14.dp, bottom = 52.dp)
-        )
-
-        // 6. Bottom Camera Control Deck
-        val bottomDockClearance = if (telemetry.isStreaming && config.autoHideDockOnStream) 20.dp else 88.dp
-        Column(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = bottomDockClearance),
-            horizontalAlignment = Alignment.CenterHorizontally
-        ) {
-            ExposureSlider(
-                valueEv = config.exposureEv,
-                minEv = telemetry.exposureRange.minEv,
-                maxEv = telemetry.exposureRange.maxEv,
-                onValueChange = onExposureChange,
+        // 3. Subtle 10% opacity corner dot when controls are hidden (unobtrusive live cue)
+        if (!controlsVisible && !config.oledSaverEnabled) {
+            Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 8.dp)
+                    .align(Alignment.TopEnd)
+                    .statusBarsPadding()
+                    .padding(top = 14.dp, end = 16.dp)
+                    .size(8.dp)
+                    .alpha(0.18f)
+                    .clip(CircleShape)
+                    .background(if (telemetry.isStreaming) LiveRed else LimeAccent)
             )
-
-            Spacer(modifier = Modifier.height(18.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                // Left Flanking Glass Button: Connection / IP Hub
-                CircularGlassDeckButton(
-                    icon = Icons.Rounded.Hub,
-                    contentDescription = "Connection Hub",
-                    badgeActive = telemetry.connectedClients > 0,
-                    onClick = onOpenHub
-                )
-
-                // Center Primary Shutter / Stream Button
-                StreamShutterButton(
-                    isStreaming = telemetry.isStreaming,
-                    onClick = onToggleStream
-                )
-
-                // Right Flanking Glass Button: Pro Controls Sheet
-                CircularGlassDeckButton(
-                    icon = Icons.Rounded.Tune,
-                    contentDescription = "Pro Controls",
-                    badgeActive = config.focusLocked || config.exposureLocked,
-                    onClick = onOpenProControls
-                )
-            }
         }
 
-        // 7. OLED Battery Saver Overlay (Tap anywhere to wake UI)
+        // 4. YouTube-Style Tap-to-Reveal / Auto-Hide HUD Overlay (alpha-only, GPU-friendly)
         AnimatedVisibility(
-            visible = config.oledSaverEnabled,
-            enter = fadeIn(tween(240)),
-            exit = fadeOut(tween(180)),
+            visible = controlsVisible && !config.oledSaverEnabled,
+            enter = fadeIn(animationSpec = tween(durationMillis = 180)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 220)),
             modifier = Modifier.fillMaxSize()
         ) {
-            OledSaverOverlay(
-                telemetry = telemetry,
+            ViewfinderHudOverlay(
                 config = config,
-                onWake = onToggleOledSaver
+                telemetry = telemetry,
+                evExpanded = evExpanded,
+                onBackToHub = onBackToHub,
+                onToggleTorch = {
+                    registerInteraction()
+                    onToggleTorch()
+                },
+                onFlipCamera = {
+                    registerInteraction()
+                    onFlipCamera()
+                },
+                onToggleGrid = {
+                    registerInteraction()
+                    onToggleGrid()
+                },
+                onToggleMirror = {
+                    registerInteraction()
+                    onToggleMirror()
+                },
+                onToggleOledSaver = {
+                    controlsVisible = false
+                    evExpanded = false
+                    onToggleOledSaver()
+                },
+                onToggleEv = {
+                    registerInteraction()
+                    evExpanded = !evExpanded
+                },
+                onExposureChange = { ev ->
+                    registerInteraction()
+                    onExposureChange(ev)
+                }
             )
         }
-    }
-}
 
-@Composable
-private fun TopStatusBar(
-    config: StreamConfig,
-    telemetry: StreamTelemetry,
-    modifier: Modifier = Modifier
-) {
-    val activeDotColor = if (telemetry.isStreaming) LimeAccent else Color(0xFF64748B)
-    val fpsDisplay = if (telemetry.isStreaming && telemetry.activeFps > 0) {
-        telemetry.activeFps
-    } else {
-        config.targetFps
-    }
-
-    GlassPill(
-        modifier = modifier,
-        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 9.dp)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        // 5. True #000000 OLED Blackout Overlay (keeps PC stream live, tap wakes cleanly)
+        AnimatedVisibility(
+            visible = config.oledSaverEnabled,
+            enter = fadeIn(animationSpec = tween(durationMillis = 200)),
+            exit = fadeOut(animationSpec = tween(durationMillis = 180)),
+            modifier = Modifier.fillMaxSize()
         ) {
             Box(
                 modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(activeDotColor)
+                    .fillMaxSize()
+                    .background(Color.Black)
+                    .clickable {
+                        onToggleOledSaver()
+                        controlsVisible = true
+                        registerInteraction()
+                    }
             )
-            Text(
-                text = if (telemetry.isStreaming) {
-                    "STATUS: ACTIVE • ${config.resolution.label} $fpsDisplay FPS"
-                } else {
-                    "STATUS: STANDBY • ${config.resolution.label} ${config.targetFps} FPS"
-                },
-                style = MaterialTheme.typography.labelMedium.tabular().copy(
-                    letterSpacing = 0.5.sp
-                ),
-                color = TextPrimary,
-                maxLines = 1
-            )
-
-            Box(
-                modifier = Modifier
-                    .width(1.dp)
-                    .height(14.dp)
-                    .background(GlassBorder)
-            )
-
-            Text(
-                text = if (telemetry.isStreaming) {
-                    "${String.format("%.1f", telemetry.bitrateMbps)} Mbps"
-                } else {
-                    "0.0 Mbps"
-                },
-                style = MaterialTheme.typography.bodySmall.tabular(),
-                color = if (telemetry.isStreaming) LimeAccent else TextSecondary,
-                maxLines = 1
-            )
-
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Icon(
-                    imageVector = if (telemetry.isCharging) {
-                        Icons.Rounded.BatteryChargingFull
-                    } else {
-                        Icons.Rounded.BatteryFull
-                    },
-                    contentDescription = "Battery",
-                    tint = if (telemetry.batteryPercent <= 15) LiveRed else TextPrimary,
-                    modifier = Modifier.size(15.dp)
-                )
-                Text(
-                    text = "${telemetry.batteryPercent}%",
-                    style = MaterialTheme.typography.bodySmall.tabular(),
-                    color = TextPrimary,
-                    maxLines = 1
-                )
-            }
         }
     }
 }
 
 @Composable
-private fun RightToolRail(
+private fun StableCameraPreview(
+    mirrorEnabled: Boolean,
+    onPreviewCreated: (PreviewView) -> Unit,
+    onSingleTap: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AndroidView(
+        factory = { ctx ->
+            PreviewView(ctx).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
+                scaleType = PreviewView.ScaleType.FILL_CENTER
+                onPreviewCreated(this)
+            }
+        },
+        update = { pv ->
+            pv.scaleX = if (mirrorEnabled) -1f else 1f
+        },
+        modifier = modifier.pointerInput(Unit) {
+            detectTapGestures { onSingleTap() }
+        }
+    )
+}
+
+@Composable
+private fun ViewfinderHudOverlay(
     config: StreamConfig,
-    hasTorch: Boolean,
+    telemetry: StreamTelemetry,
+    evExpanded: Boolean,
+    onBackToHub: () -> Unit,
     onToggleTorch: () -> Unit,
     onFlipCamera: () -> Unit,
     onToggleGrid: () -> Unit,
     onToggleMirror: () -> Unit,
     onToggleOledSaver: () -> Unit,
-    modifier: Modifier = Modifier
+    onToggleEv: () -> Unit,
+    onExposureChange: (Float) -> Unit
 ) {
-    Surface(
-        modifier = modifier,
-        shape = RoundedCornerShape(32.dp),
-        color = GlassOverlay,
-        border = BorderStroke(1.dp, GlassBorder)
-    ) {
-        Column(
-            modifier = Modifier.padding(horizontal = 7.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-            horizontalAlignment = Alignment.CenterHorizontally
+    val hasTorch = telemetry.hasTorch && !config.useFrontCamera
+
+    Box(modifier = Modifier.fillMaxSize()) {
+        // Lightweight edge scrims (alpha gradient, zero expensive blur)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(110.dp)
+                .align(Alignment.TopCenter)
+                .background(
+                    Brush.verticalGradient(listOf(Color(0x99000000), Color.Transparent))
+                )
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(190.dp)
+                .align(Alignment.BottomCenter)
+                .background(
+                    Brush.verticalGradient(listOf(Color.Transparent, Color(0xAA000000)))
+                )
+        )
+
+        // Top Bar: Back to Hub + Slim Status Pill
+        Row(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .fillMaxWidth()
+                .statusBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
-            RailButton(
-                icon = if (config.torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
-                label = "FLASH",
-                active = config.torchEnabled && hasTorch,
-                enabled = hasTorch,
-                onClick = onToggleTorch
-            )
-            RailButton(
-                icon = Icons.Rounded.Cameraswitch,
-                label = "FLIP",
-                active = config.useFrontCamera,
-                onClick = onFlipCamera
-            )
-            RailButton(
-                icon = if (config.gridEnabled) Icons.Rounded.GridOn else Icons.Rounded.GridOff,
-                label = "GRID",
-                active = config.gridEnabled,
-                onClick = onToggleGrid
-            )
-            RailButton(
-                icon = Icons.Rounded.Flip,
-                label = "MIRROR",
-                active = config.mirrorEnabled,
-                onClick = onToggleMirror
-            )
-            RailButton(
-                icon = Icons.Rounded.DarkMode,
-                label = "OLED",
-                active = config.oledSaverEnabled,
-                onClick = onToggleOledSaver
-            )
+            Box(
+                modifier = Modifier
+                    .size(38.dp)
+                    .clip(CircleShape)
+                    .background(GlassOverlay)
+                    .border(1.dp, GlassBorder, CircleShape)
+                    .clickable(onClick = onBackToHub),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                    contentDescription = "Back to Hub",
+                    tint = TextPrimary,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+
+            GlassPill(
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 8.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(7.dp)
+                            .clip(CircleShape)
+                            .background(if (telemetry.isStreaming) LiveRed else LimeAccent)
+                    )
+                    Text(
+                        text = if (telemetry.isStreaming) {
+                            "LIVE • ${config.resolution.label} ${telemetry.activeFps} FPS"
+                        } else {
+                            "PREVIEW • ${config.resolution.label}"
+                        },
+                        style = MaterialTheme.typography.labelMedium.tabular(),
+                        color = TextPrimary,
+                        maxLines = 1
+                    )
+                    if (telemetry.isStreaming) {
+                        Box(
+                            modifier = Modifier
+                                .width(1.dp)
+                                .height(12.dp)
+                                .background(GlassBorder)
+                        )
+                        Text(
+                            text = "${String.format("%.1f", telemetry.bitrateMbps)} Mbps",
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = LimeAccent,
+                            maxLines = 1
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            imageVector = if (telemetry.isCharging) {
+                                Icons.Rounded.BatteryChargingFull
+                            } else {
+                                Icons.Rounded.BatteryFull
+                            },
+                            contentDescription = "Battery",
+                            tint = if (telemetry.batteryPercent <= 15) LiveRed else TextPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "${telemetry.batteryPercent}%",
+                            style = MaterialTheme.typography.bodySmall.tabular(),
+                            color = TextPrimary,
+                            maxLines = 1
+                        )
+                    }
+                }
+            }
+        }
+
+        // Bottom Controls: Expandable EV Slider + Single Compact Pill Bar
+        Column(
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .padding(horizontal = 16.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            AnimatedVisibility(
+                visible = evExpanded,
+                enter = fadeIn(tween(150)),
+                exit = fadeOut(tween(150))
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xCC121514),
+                    border = BorderStroke(1.dp, GlassBorder),
+                    modifier = Modifier.fillMaxWidth(0.92f)
+                ) {
+                    ExposureSlider(
+                        valueEv = config.exposureEv,
+                        minEv = telemetry.exposureRange.minEv,
+                        maxEv = telemetry.exposureRange.maxEv,
+                        onValueChange = onExposureChange,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+
+            Surface(
+                shape = CircleShape,
+                color = Color(0xBF121514),
+                border = BorderStroke(1.dp, GlassBorder)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    HudToolButton(
+                        icon = Icons.Rounded.Cameraswitch,
+                        label = "Flip",
+                        active = config.useFrontCamera,
+                        onClick = onFlipCamera
+                    )
+                    HudToolButton(
+                        icon = if (config.torchEnabled) Icons.Rounded.FlashOn else Icons.Rounded.FlashOff,
+                        label = "Flash",
+                        active = config.torchEnabled && hasTorch,
+                        enabled = hasTorch,
+                        onClick = onToggleTorch
+                    )
+                    HudToolButton(
+                        icon = Icons.Rounded.Flip,
+                        label = "Mirror",
+                        active = config.mirrorEnabled,
+                        onClick = onToggleMirror
+                    )
+                    HudToolButton(
+                        icon = if (config.gridEnabled) Icons.Rounded.GridOn else Icons.Rounded.GridOff,
+                        label = "Grid",
+                        active = config.gridEnabled,
+                        onClick = onToggleGrid
+                    )
+                    HudToolButton(
+                        icon = Icons.Rounded.DarkMode,
+                        label = "OLED",
+                        active = config.oledSaverEnabled,
+                        onClick = onToggleOledSaver
+                    )
+                    HudToolButton(
+                        icon = Icons.Rounded.Exposure,
+                        label = "EV",
+                        active = evExpanded || config.exposureEv != 0f,
+                        onClick = onToggleEv
+                    )
+                }
+            }
         }
     }
 }
 
 @Composable
-private fun RailButton(
+private fun HudToolButton(
     icon: ImageVector,
     label: String,
     active: Boolean,
@@ -493,19 +498,19 @@ private fun RailButton(
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .clip(RoundedCornerShape(16.dp))
+            .clip(RoundedCornerShape(14.dp))
             .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = 2.dp, vertical = 2.dp)
+            .padding(horizontal = 6.dp, vertical = 2.dp)
     ) {
         Box(
             modifier = Modifier
-                .size(38.dp)
+                .size(36.dp)
                 .clip(CircleShape)
                 .background(
                     when {
                         !enabled -> Color(0x22000000)
                         active -> LimeAccent
-                        else -> Color(0x4D262B29)
+                        else -> Color(0x44262B29)
                     }
                 )
                 .border(
@@ -523,128 +528,19 @@ private fun RailButton(
                     active -> ObsidianBg
                     else -> TextPrimary
                 },
-                modifier = Modifier.size(19.dp)
+                modifier = Modifier.size(18.dp)
             )
         }
-        Spacer(modifier = Modifier.height(3.dp))
+        Spacer(modifier = Modifier.height(2.dp))
         Text(
             text = label,
-            style = MaterialTheme.typography.labelSmall.copy(fontSize = 8.sp),
+            style = MaterialTheme.typography.labelSmall.copy(
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium
+            ),
             color = if (active && enabled) LimeAccent else TextSecondary,
             maxLines = 1
         )
-    }
-}
-
-@Composable
-private fun CircularGlassDeckButton(
-    icon: ImageVector,
-    contentDescription: String,
-    badgeActive: Boolean,
-    onClick: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .size(56.dp)
-            .clip(CircleShape)
-            .background(GlassOverlay)
-            .border(1.dp, GlassBorder, CircleShape)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        Icon(
-            imageVector = icon,
-            contentDescription = contentDescription,
-            tint = TextPrimary,
-            modifier = Modifier.size(24.dp)
-        )
-        if (badgeActive) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(11.dp)
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(LimeAccent)
-            )
-        }
-    }
-}
-
-@Composable
-private fun StreamShutterButton(
-    isStreaming: Boolean,
-    onClick: () -> Unit
-) {
-    val infiniteTransition = rememberInfiniteTransition(label = "shutterPulse")
-    val pulseScale by infiniteTransition.animateFloat(
-        initialValue = 1f,
-        targetValue = 1.12f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(900, easing = FastOutSlowInEasing),
-            repeatMode = RepeatMode.Reverse
-        ),
-        label = "pulseScale"
-    )
-
-    Box(
-        modifier = Modifier
-            .size(82.dp)
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center
-    ) {
-        // Pulsing halo when actively streaming
-        if (isStreaming) {
-            Box(
-                modifier = Modifier
-                    .size(78.dp)
-                    .scale(pulseScale)
-                    .clip(CircleShape)
-                    .background(Color(0x33EF4444))
-            )
-        }
-
-        // Outer crisp white ring
-        Box(
-            modifier = Modifier
-                .size(76.dp)
-                .clip(CircleShape)
-                .background(Color(0x260B0D0C))
-                .border(3.5.dp, TextPrimary, CircleShape),
-            contentAlignment = Alignment.Center
-        ) {
-            if (isStreaming) {
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(LiveRed),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Stop,
-                        contentDescription = "Stop Stream",
-                        tint = TextPrimary,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            } else {
-                Box(
-                    modifier = Modifier
-                        .size(58.dp)
-                        .clip(CircleShape)
-                        .background(TextPrimary),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clip(CircleShape)
-                            .border(2.5.dp, ObsidianBg, CircleShape)
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -653,7 +549,6 @@ private fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
     Canvas(modifier = modifier) {
         val strokeColor = Color(0x33FFFFFF)
         val strokeWidth = 1.dp.toPx()
-
         val thirdW = size.width / 3f
         val thirdH = size.height / 3f
 
@@ -661,91 +556,5 @@ private fun RuleOfThirdsGrid(modifier: Modifier = Modifier) {
         drawLine(strokeColor, Offset(thirdW * 2f, 0f), Offset(thirdW * 2f, size.height), strokeWidth)
         drawLine(strokeColor, Offset(0f, thirdH), Offset(size.width, thirdH), strokeWidth)
         drawLine(strokeColor, Offset(0f, thirdH * 2f), Offset(size.width, thirdH * 2f), strokeWidth)
-    }
-}
-
-@Composable
-private fun CenterCrosshair(
-    color: Color,
-    modifier: Modifier = Modifier
-) {
-    Canvas(modifier = modifier.size(22.dp)) {
-        val cx = size.width / 2f
-        val cy = size.height / 2f
-        val stroke = 1.5.dp.toPx()
-        drawLine(color, Offset(cx - 8.dp.toPx(), cy), Offset(cx + 8.dp.toPx(), cy), stroke, StrokeCap.Round)
-        drawLine(color, Offset(cx, cy - 8.dp.toPx()), Offset(cx, cy + 8.dp.toPx()), stroke, StrokeCap.Round)
-    }
-}
-
-@Composable
-private fun FocusBracketReticle() {
-    Canvas(modifier = Modifier.size(84.dp)) {
-        val len = 18.dp.toPx()
-        val stroke = 2.dp.toPx()
-        val c = LimeAccent
-        val w = size.width
-        val h = size.height
-
-        // Corner brackets (Apex Pro inspired)
-        drawLine(c, Offset(0f, 0f), Offset(len, 0f), stroke, StrokeCap.Round)
-        drawLine(c, Offset(0f, 0f), Offset(0f, len), stroke, StrokeCap.Round)
-
-        drawLine(c, Offset(w, 0f), Offset(w - len, 0f), stroke, StrokeCap.Round)
-        drawLine(c, Offset(w, 0f), Offset(w, len), stroke, StrokeCap.Round)
-
-        drawLine(c, Offset(0f, h), Offset(len, h), stroke, StrokeCap.Round)
-        drawLine(c, Offset(0f, h), Offset(0f, h - len), stroke, StrokeCap.Round)
-
-        drawLine(c, Offset(w, h), Offset(w - len, h), stroke, StrokeCap.Round)
-        drawLine(c, Offset(w, h), Offset(w, h - len), stroke, StrokeCap.Round)
-
-        // Inner crosshair
-        val cx = w / 2f
-        val cy = h / 2f
-        drawLine(Color.White, Offset(cx - 9.dp.toPx(), cy), Offset(cx + 9.dp.toPx(), cy), 1.6.dp.toPx(), StrokeCap.Round)
-        drawLine(Color.White, Offset(cx, cy - 9.dp.toPx()), Offset(cx, cy + 9.dp.toPx()), 1.6.dp.toPx(), StrokeCap.Round)
-    }
-}
-
-@Composable
-private fun OledSaverOverlay(
-    telemetry: StreamTelemetry,
-    config: StreamConfig,
-    onWake: () -> Unit
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xF5000000))
-            .clickable(onClick = onWake),
-        contentAlignment = Alignment.Center
-    ) {
-        Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Box(
-                modifier = Modifier
-                    .size(10.dp)
-                    .clip(CircleShape)
-                    .background(if (telemetry.isStreaming) LimeAccent else Color(0xFF3F4643))
-            )
-            Spacer(modifier = Modifier.height(14.dp))
-            Text(
-                text = if (telemetry.isStreaming) "OLED SAVER • STREAMING LIVE" else "OLED SAVER • STANDBY",
-                style = MaterialTheme.typography.labelMedium.tabular(),
-                color = Color(0x99F8FAFC)
-            )
-            Spacer(modifier = Modifier.height(6.dp))
-            Text(
-                text = "${config.resolution.label} • ${telemetry.activeFps} FPS • ${telemetry.batteryPercent}%",
-                style = MaterialTheme.typography.bodySmall.tabular(),
-                color = Color(0x6694A3B8)
-            )
-            Spacer(modifier = Modifier.height(24.dp))
-            Text(
-                text = "Tap anywhere to wake preview",
-                style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                color = Color(0x4D94A3B8)
-            )
-        }
     }
 }

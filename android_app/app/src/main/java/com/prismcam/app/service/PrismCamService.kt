@@ -26,6 +26,7 @@ import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.util.BatteryMonitor
 import com.prismcam.app.util.NetworkUtils
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -35,6 +36,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
+/**
+ * Battery-first foreground service owning BOTH the lightweight HTTP server and CameraX.
+ * - When connectedClients == 0 and test-camera is OFF: CameraX is 100% UNBOUND (green dot OFF).
+ * - Moment a PC connects to /video: automatically binds CameraX + ImageAnalysis & promotes to foreground.
+ * - Moment connectedClients drops to 0: immediately unbinds CameraX, releases locks, and returns to Hub.
+ */
 class PrismCamService : LifecycleService() {
 
     inner class LocalBinder : Binder() {
@@ -49,6 +56,10 @@ class PrismCamService : LifecycleService() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    @Volatile
+    private var isTestCameraActive = false
+    @Volatile
+    private var lastAudioEmitMs = 0L
 
     private val _config = MutableStateFlow(StreamConfig())
     val config: StateFlow<StreamConfig> = _config.asStateFlow()
@@ -61,10 +72,18 @@ class PrismCamService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
 
-        httpServer = MjpegHttpServer(port = _config.value.port)
+        httpServer = MjpegHttpServer(
+            port = _config.value.port,
+            onClientCountChanged = { count ->
+                lifecycleScope.launch(Dispatchers.Main) {
+                    handleClientCountChanged(count)
+                }
+            }
+        )
         audioMonitor = AudioLevelMonitor(this)
         cameraEngine = CameraStreamEngine(
             context = this,
+            hasActiveConsumers = { httpServer.hasActiveClients() },
             onEncodedFrame = { jpeg, latencyMs ->
                 httpServer.publishFrame(jpeg, latencyMs)
             },
@@ -95,36 +114,96 @@ class PrismCamService : LifecycleService() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         super.onStartCommand(intent, flags, startId)
         when (intent?.action) {
-            ACTION_START_STREAM -> startStreaming()
-            ACTION_STOP_STREAM -> stopStreaming()
+            ACTION_STOP_STREAM -> stopAllSessions()
         }
         return START_STICKY
     }
 
+    private fun handleClientCountChanged(count: Int) {
+        if (count > 0) {
+            val hasCamera = hasCameraPermission()
+            if (!hasCamera) {
+                _telemetry.update {
+                    it.copy(
+                        connectedClients = count,
+                        statusMessage = "NO CAMERA PERMISSION"
+                    )
+                }
+                return
+            }
+
+            isTestCameraActive = false
+            promoteToForeground()
+            acquireLocks()
+            cameraEngine.setStreamingEnabled(true)
+            cameraEngine.bind(this, _config.value, withAnalysis = true, forceRebind = !cameraEngine.isBound())
+            httpServer.updateStatusMeta(_config.value.resolution.label, _config.value.targetFps, isStreaming = true)
+
+            _telemetry.update {
+                it.copy(
+                    isStreaming = true,
+                    isTestCameraActive = false,
+                    isCameraActive = true,
+                    connectedClients = count,
+                    statusMessage = "LIVE"
+                )
+            }
+        } else {
+            // Immediate true disconnect cleanup: shut off camera sensor & return to Hub
+            cameraEngine.setStreamingEnabled(false)
+            httpServer.updateStatusMeta(_config.value.resolution.label, _config.value.targetFps, isStreaming = false)
+            if (!isTestCameraActive) {
+                cameraEngine.unbind()
+                audioMonitor.stop()
+            }
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+
+            _telemetry.update {
+                it.copy(
+                    isStreaming = false,
+                    isCameraActive = isTestCameraActive,
+                    connectedClients = 0,
+                    lastClientIp = null,
+                    activeFps = 0,
+                    bitrateMbps = 0f,
+                    latencyMs = 0,
+                    statusMessage = if (isTestCameraActive) "PREVIEW" else "WAITING"
+                )
+            }
+        }
+    }
+
     private fun observeTelemetryStreams() {
+        // Already throttled to 1 Hz inside MjpegHttpServer (except instant 0<->1 client transitions)
         lifecycleScope.launch {
             httpServer.metrics.collectLatest { m ->
                 _telemetry.update { current ->
-                    val status = when {
-                        current.isStreaming && m.connectedClients > 0 -> "ACTIVE"
-                        current.isStreaming -> "ACTIVE"
-                        else -> "STANDBY"
-                    }
+                    val live = m.connectedClients > 0
                     current.copy(
                         isServerRunning = m.isRunning,
                         connectedClients = m.connectedClients,
-                        lastClientIp = m.lastClientIp,
-                        activeFps = if (current.isStreaming) m.servedFps else 0,
-                        bitrateMbps = if (current.isStreaming) m.bitrateMbps else 0f,
-                        latencyMs = if (current.isStreaming) m.latencyMs else 0,
-                        statusMessage = status
+                        lastClientIp = if (live) m.lastClientIp else null,
+                        activeFps = if (live) m.servedFps else 0,
+                        bitrateMbps = if (live) m.bitrateMbps else 0f,
+                        latencyMs = if (live) m.latencyMs else 0,
+                        isStreaming = live,
+                        statusMessage = when {
+                            live -> "LIVE"
+                            isTestCameraActive -> "PREVIEW"
+                            else -> "WAITING"
+                        }
                     )
                 }
             }
         }
 
+        // Throttle audio level UI updates to max 1 Hz when active (zero churn when idle)
         lifecycleScope.launch {
             audioMonitor.state.collectLatest { audio ->
+                val now = System.currentTimeMillis()
+                if (now - lastAudioEmitMs < 1000L) return@collectLatest
+                lastAudioEmitMs = now
                 _telemetry.update {
                     it.copy(
                         audioLevel = audio.level,
@@ -148,30 +227,64 @@ class PrismCamService : LifecycleService() {
         lifecycleScope.launch {
             while (isActive) {
                 val ip = NetworkUtils.getLocalIpAddress()
-                _telemetry.update { it.copy(localIp = ip) }
-                delay(3000L)
+                if (ip != _telemetry.value.localIp) {
+                    _telemetry.update { it.copy(localIp = ip) }
+                }
+                delay(4000L)
             }
         }
     }
 
-    fun ensureCameraBound(previewView: PreviewView?, forceRebind: Boolean = false) {
-        val hasCamera = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasCamera) return
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
-        if (previewView != null) {
-            cameraEngine.attachPreviewView(previewView, forceRefreshSurface = false)
+    /**
+     * Explicitly starts preview-only "Test Camera" mode when user taps the button on Hub.
+     * Does NOT enable JPEG encoding or wake locks, saving maximum battery.
+     */
+    fun startTestCamera() {
+        if (!hasCameraPermission()) return
+        if (httpServer.hasActiveClients()) return
+
+        isTestCameraActive = true
+        cameraEngine.setStreamingEnabled(false)
+        cameraEngine.bind(this, _config.value, withAnalysis = false, forceRebind = false)
+        _telemetry.update {
+            it.copy(
+                isTestCameraActive = true,
+                isCameraActive = true,
+                statusMessage = "PREVIEW"
+            )
         }
-        if (forceRebind || !cameraEngine.isBound()) {
-            cameraEngine.bind(this, _config.value, forceRebind = forceRebind)
-            audioMonitor.start()
+    }
+
+    /**
+     * Exits "Test Camera" mode and immediately unbinds CameraX if no PC is connected.
+     */
+    fun stopTestCamera() {
+        isTestCameraActive = false
+        if (!httpServer.hasActiveClients()) {
+            cameraEngine.setStreamingEnabled(false)
+            cameraEngine.unbind()
+            audioMonitor.stop()
+            _telemetry.update {
+                it.copy(
+                    isTestCameraActive = false,
+                    isCameraActive = false,
+                    statusMessage = "WAITING"
+                )
+            }
         }
     }
 
     fun attachPreviewView(previewView: PreviewView?, forceRefreshSurface: Boolean = false) {
         cameraEngine.attachPreviewView(previewView, forceRefreshSurface = forceRefreshSurface)
+        if (previewView != null && (httpServer.hasActiveClients() || isTestCameraActive)) {
+            if (!cameraEngine.isBound() && hasCameraPermission()) {
+                val withAnalysis = httpServer.hasActiveClients()
+                cameraEngine.bind(this, _config.value, withAnalysis = withAnalysis, forceRebind = true)
+            }
+        }
     }
 
     fun detachPreviewView(previewView: PreviewView) {
@@ -179,84 +292,63 @@ class PrismCamService : LifecycleService() {
     }
 
     fun onUiResume(previewView: PreviewView?) {
-        val hasCamera = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasCamera) return
+        val shouldKeepCamera = httpServer.hasActiveClients() || isTestCameraActive
+        if (!shouldKeepCamera) {
+            // Strictly stay OFF when no PC is connected!
+            cameraEngine.unbind()
+            return
+        }
+        if (!hasCameraPermission()) return
 
         if (previewView != null) {
             cameraEngine.attachPreviewView(previewView, forceRefreshSurface = true)
         }
         if (!cameraEngine.isBound()) {
-            // Rebind cleanly after returning from background or if hardware session errored
-            cameraEngine.bind(this, _config.value, forceRebind = true)
+            val withAnalysis = httpServer.hasActiveClients()
+            cameraEngine.bind(this, _config.value, withAnalysis = withAnalysis, forceRebind = true)
         } else {
             cameraEngine.refreshPreviewSurface()
-        }
-        audioMonitor.start()
-        audioMonitor.setMuted(_config.value.micMuted)
-    }
-
-    fun onUiPause() {
-        // Keep camera alive only while actively streaming in ForegroundService mode
-        if (!_telemetry.value.isStreaming) {
-            audioMonitor.stop()
         }
     }
 
     fun onUiStop() {
-        if (!_telemetry.value.isStreaming) {
+        // Unbind Test Camera when leaving the app; keep foreground stream alive if PC is connected
+        if (!httpServer.hasActiveClients()) {
+            isTestCameraActive = false
             cameraEngine.unbind()
             audioMonitor.stop()
+            _telemetry.update {
+                it.copy(
+                    isTestCameraActive = false,
+                    isCameraActive = false,
+                    statusMessage = "WAITING"
+                )
+            }
         }
     }
 
-    fun toggleStreaming() {
-        if (_telemetry.value.isStreaming) {
-            stopStreaming()
-        } else {
-            startStreaming()
-        }
-    }
-
-    fun startStreaming() {
-        val hasCamera = ContextCompat.checkSelfPermission(
-            this,
-            Manifest.permission.CAMERA
-        ) == PackageManager.PERMISSION_GRANTED
-        if (!hasCamera) return
-
-        promoteToForeground()
-        acquireLocks()
-        httpServer.start()
-        cameraEngine.setStreamingEnabled(true)
-        if (!cameraEngine.isBound()) {
-            cameraEngine.bind(this, _config.value, forceRebind = true)
-        }
-        audioMonitor.start()
-        audioMonitor.setMuted(_config.value.micMuted)
-
-        val cfg = _config.value
-        httpServer.updateStatusMeta(cfg.resolution.label, cfg.targetFps, isStreaming = true)
-        _telemetry.update { it.copy(isStreaming = true, statusMessage = "ACTIVE") }
-    }
-
-    fun stopStreaming() {
+    fun stopAllSessions() {
+        isTestCameraActive = false
         cameraEngine.setStreamingEnabled(false)
-        val cfg = _config.value
-        httpServer.updateStatusMeta(cfg.resolution.label, cfg.targetFps, isStreaming = false)
+        cameraEngine.unbind()
+        audioMonitor.stop()
+        releaseLocks()
+        httpServer.stop()
+        httpServer.start() // Restart clean listener immediately so PC can reconnect cleanly
+        stopForeground(STOP_FOREGROUND_REMOVE)
         _telemetry.update {
             it.copy(
                 isStreaming = false,
+                isTestCameraActive = false,
+                isCameraActive = false,
+                connectedClients = 0,
+                lastClientIp = null,
                 activeFps = 0,
                 bitrateMbps = 0f,
                 latencyMs = 0,
-                statusMessage = "STANDBY"
+                statusMessage = "WAITING"
             )
         }
-        releaseLocks()
-        stopForeground(STOP_FOREGROUND_REMOVE)
     }
 
     fun updateConfig(transform: (StreamConfig) -> StreamConfig) {
@@ -266,23 +358,27 @@ class PrismCamService : LifecycleService() {
         httpServer.updateStatusMeta(
             resolutionLabel = updated.resolution.label,
             targetFps = updated.targetFps,
-            isStreaming = _telemetry.value.isStreaming
+            isStreaming = httpServer.hasActiveClients()
         )
-        if (cameraEngine.isBound()) {
-            cameraEngine.updateLiveConfig(updated)
-        } else {
-            val hasCamera = ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.CAMERA
-            ) == PackageManager.PERMISSION_GRANTED
-            if (hasCamera) {
-                cameraEngine.bind(this, updated, forceRebind = true)
+        // Only touch CameraX hardware if a stream or Test Camera is actively running!
+        if (httpServer.hasActiveClients() || isTestCameraActive) {
+            if (cameraEngine.isBound()) {
+                cameraEngine.updateLiveConfig(updated)
+            } else if (hasCameraPermission()) {
+                cameraEngine.bind(
+                    this,
+                    updated,
+                    withAnalysis = httpServer.hasActiveClients(),
+                    forceRebind = true
+                )
             }
         }
     }
 
     fun tapToFocus(normX: Float, normY: Float) {
-        cameraEngine.tapToFocus(normX, normY)
+        if (cameraEngine.isBound()) {
+            cameraEngine.tapToFocus(normX, normY)
+        }
     }
 
     fun refreshNetworkIp() {
@@ -326,12 +422,12 @@ class PrismCamService : LifecycleService() {
         val port = _config.value.port
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("PrismCam • Streaming Live")
+            .setContentTitle("PrismCam • Streaming Live to PC")
             .setContentText("http://$ip:$port/video")
             .setColor(0xFFA3E635.toInt())
             .setOngoing(true)
             .setContentIntent(openIntent)
-            .addAction(android.R.drawable.ic_media_pause, "Stop", stopIntent)
+            .addAction(android.R.drawable.ic_media_pause, "Disconnect", stopIntent)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .build()
     }
@@ -389,7 +485,6 @@ class PrismCamService : LifecycleService() {
     }
 
     companion object {
-        const val ACTION_START_STREAM = "com.prismcam.app.ACTION_START_STREAM"
         const val ACTION_STOP_STREAM = "com.prismcam.app.ACTION_STOP_STREAM"
         private const val NOTIFICATION_ID = 4747
     }

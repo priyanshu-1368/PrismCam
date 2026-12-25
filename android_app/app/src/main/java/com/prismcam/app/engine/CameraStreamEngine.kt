@@ -39,6 +39,7 @@ import kotlin.math.roundToInt
  */
 class CameraStreamEngine(
     private val context: Context,
+    private val hasActiveConsumers: () -> Boolean,
     private val onEncodedFrame: (jpegBytes: ByteArray, latencyMs: Int) -> Unit,
     private val onCameraCapabilitiesChanged: (hasTorch: Boolean, exposureRange: ExposureRangeInfo) -> Unit
 ) {
@@ -66,6 +67,9 @@ class CameraStreamEngine(
 
     @Volatile
     private var isStreamingFrames: Boolean = false
+
+    @Volatile
+    private var includeAnalysisUseCase: Boolean = true
 
     @Volatile
     private var lastFrameEmitNs: Long = 0L
@@ -123,14 +127,21 @@ class CameraStreamEngine(
 
     fun isBound(): Boolean = activeCamera != null && previewUseCase != null && !isCameraError
 
-    fun bind(lifecycleOwner: LifecycleOwner, config: StreamConfig, forceRebind: Boolean = false) {
+    fun bind(
+        lifecycleOwner: LifecycleOwner,
+        config: StreamConfig,
+        withAnalysis: Boolean = true,
+        forceRebind: Boolean = false
+    ) {
         runOnMain {
+            val modeChanged = includeAnalysisUseCase != withAnalysis
+            includeAnalysisUseCase = withAnalysis
             boundLifecycleOwner = lifecycleOwner
             currentConfig = config
 
             val existingProvider = cameraProvider
             if (existingProvider != null) {
-                if (forceRebind || !isBound()) {
+                if (forceRebind || modeChanged || !isBound()) {
                     rebindInternal(existingProvider, lifecycleOwner, config)
                 } else {
                     refreshPreviewSurface()
@@ -372,41 +383,54 @@ class CameraStreamEngine(
             }
 
             val preview = previewBuilder.build()
-            val analysis = analysisBuilder.build().also { useCase ->
-                useCase.setAnalyzer(analysisExecutor) { imageProxy ->
-                    try {
-                        val cfg = currentConfig
-                        if (isStreamingFrames) {
-                            val minIntervalNs = 1_000_000_000L / cfg.targetFps.coerceIn(15, 60)
-                            val nowNs = SystemClock.elapsedRealtimeNanos()
-                            if (nowNs - lastFrameEmitNs >= minIntervalNs) {
-                                lastFrameEmitNs = nowNs
-                                val t0 = SystemClock.elapsedRealtime()
-                                val jpeg = converter.convert(
-                                    image = imageProxy,
-                                    quality = cfg.jpegQuality,
-                                    mirrorHorizontal = cfg.mirrorEnabled
-                                )
-                                val encodeMs = (SystemClock.elapsedRealtime() - t0).toInt()
-                                if (jpeg != null && jpeg.isNotEmpty()) {
-                                    onEncodedFrame(jpeg, encodeMs)
+            val bindAnalysis = includeAnalysisUseCase
+            val analysis = if (bindAnalysis) {
+                analysisBuilder.build().also { useCase ->
+                    useCase.setAnalyzer(analysisExecutor) { imageProxy ->
+                        try {
+                            val cfg = currentConfig
+                            if (isStreamingFrames && hasActiveConsumers()) {
+                                val minIntervalNs = 1_000_000_000L / cfg.targetFps.coerceIn(15, 60)
+                                val nowNs = SystemClock.elapsedRealtimeNanos()
+                                if (nowNs - lastFrameEmitNs >= minIntervalNs) {
+                                    lastFrameEmitNs = nowNs
+                                    val t0 = SystemClock.elapsedRealtime()
+                                    val jpeg = converter.convert(
+                                        image = imageProxy,
+                                        quality = cfg.jpegQuality,
+                                        mirrorHorizontal = cfg.mirrorEnabled
+                                    )
+                                    val encodeMs = (SystemClock.elapsedRealtime() - t0).toInt()
+                                    if (jpeg != null && jpeg.isNotEmpty()) {
+                                        onEncodedFrame(jpeg, encodeMs)
+                                    }
                                 }
                             }
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Frame processing error", e)
+                        } finally {
+                            imageProxy.close()
                         }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Frame processing error", e)
-                    } finally {
-                        imageProxy.close()
                     }
                 }
+            } else {
+                null
             }
 
-            val camera = provider.bindToLifecycle(
-                lifecycleOwner,
-                selector,
-                preview,
-                analysis
-            )
+            val camera = if (analysis != null) {
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    selector,
+                    preview,
+                    analysis
+                )
+            } else {
+                provider.bindToLifecycle(
+                    lifecycleOwner,
+                    selector,
+                    preview
+                )
+            }
 
             // Attach Preview SurfaceProvider right after bind so TextureView renders immediately
             currentPreviewView?.let { pv ->

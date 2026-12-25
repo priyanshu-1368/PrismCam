@@ -20,7 +20,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Settings
-import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
@@ -56,14 +55,8 @@ fun FloatingNavDock(
         Row(
             modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            DockItem(
-                icon = Icons.Rounded.Videocam,
-                contentDescription = "Camera",
-                selected = selectedTab == AppTab.CAMERA,
-                onClick = { onTabSelected(AppTab.CAMERA) }
-            )
             DockItem(
                 icon = Icons.Rounded.Hub,
                 contentDescription = "Hub",
@@ -99,7 +92,7 @@ private fun DockItem(
 
     Box(
         modifier = Modifier
-            .width(64.dp)
+            .width(72.dp)
             .height(48.dp)
             .clip(CircleShape)
             .background(bgColor)
