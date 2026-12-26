@@ -24,9 +24,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
-import androidx.compose.animation.slideInVertically
-import androidx.compose.animation.slideOutVertically
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -34,15 +31,11 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.pager.HorizontalPager
-import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Videocam
@@ -57,7 +50,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,21 +60,19 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
-import com.prismcam.app.model.AppTab
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamSource
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.service.PrismCamService
 import com.prismcam.app.ui.components.AmbientGlassBackdrop
 import com.prismcam.app.ui.components.BentoCard
-import com.prismcam.app.ui.components.FloatingNavDock
 import com.prismcam.app.ui.screens.HubScreen
+import com.prismcam.app.ui.screens.SettingsCategory
 import com.prismcam.app.ui.screens.SettingsScreen
 import com.prismcam.app.ui.screens.ViewfinderScreen
 import com.prismcam.app.ui.theme.LocalPrismColors
 import com.prismcam.app.ui.theme.PrismCamTheme
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity() {
 
@@ -150,7 +140,6 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PrismCamRoot(
     service: PrismCamService?,
@@ -158,12 +147,11 @@ private fun PrismCamRoot(
 ) {
     val palette = LocalPrismColors.current
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
 
-    val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
+    var showSettings by remember { mutableStateOf(false) }
+    var settingsCategory by remember { mutableStateOf<SettingsCategory?>(null) }
     var showViewfinder by remember { mutableStateOf(false) }
     var activePreviewView by remember { mutableStateOf<TextureView?>(null) }
-    var previousStreamingState by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
     val requiredPermissions = remember {
@@ -232,6 +220,10 @@ private fun PrismCamRoot(
     val config by configFlow.collectAsState()
     val telemetry by telemetryFlow.collectAsState()
 
+    // NOTE (v4.1 root-cause fix): We intentionally DO NOT auto-navigate to ViewfinderScreen
+    // when DroidCam connects. Camera2 + MediaCodec run headless inside PrismCamService so
+    // connecting/opening preview never interrupts or loops the live TCP video stream.
+
     BackHandler {
         when {
             showViewfinder -> {
@@ -239,8 +231,11 @@ private fun PrismCamRoot(
                 if (!telemetry.isStreaming) service?.stopTestCamera()
                 showViewfinder = false
             }
-            pagerState.currentPage != 0 -> {
-                scope.launch { pagerState.animateScrollToPage(0) }
+            showSettings && settingsCategory != null -> {
+                settingsCategory = null
+            }
+            showSettings -> {
+                showSettings = false
             }
             else -> {
                 val now = System.currentTimeMillis()
@@ -262,16 +257,6 @@ private fun PrismCamRoot(
                 }
             }
         }
-    }
-
-    LaunchedEffect(telemetry.isStreaming, config.source) {
-        if (telemetry.isStreaming && !previousStreamingState && config.source == StreamSource.CAMERA) {
-            showViewfinder = true
-        } else if (!telemetry.isStreaming && previousStreamingState) {
-            service?.updateConfig { it.copy(oledSaverEnabled = false) }
-            showViewfinder = false
-        }
-        previousStreamingState = telemetry.isStreaming
     }
 
     LaunchedEffect(service, showViewfinder, activePreviewView) {
@@ -296,61 +281,61 @@ private fun PrismCamRoot(
         }
 
         AmbientGlassBackdrop(modifier = Modifier.fillMaxSize()) {
-            HorizontalPager(
-                state = pagerState,
-                modifier = Modifier.fillMaxSize()
-            ) { page ->
-                if (page == 0) {
-                    HubScreen(
-                        config = config,
-                        telemetry = telemetry,
-                        onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
-                        onSourceChanged = { src -> requestSourceSwitch(src) },
-                        onPortChanged = { newPort -> service?.updatePort(newPort) ?: false },
-                        onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
-                        onRefreshIp = { service?.refreshNetworkIp() },
-                        onTestCamera = {
-                            if (config.source == StreamSource.SCREEN) {
-                                requestSourceSwitch(StreamSource.SCREEN)
-                            } else {
-                                service?.startTestCamera()
-                                showViewfinder = true
-                            }
-                        },
-                        onStopScreenShare = { service?.switchToCameraSource() }
-                    )
-                } else {
-                    SettingsScreen(
-                        config = config,
-                        telemetry = telemetry,
-                        onSourceChanged = { src -> requestSourceSwitch(src) },
-                        onWebControlChanged = { en, p -> service?.updateWebControl(en, p) ?: false },
-                        onUpdateConfig = { transform -> service?.updateConfig(transform) }
-                    )
-                }
-            }
-
-            AnimatedVisibility(
-                visible = !showViewfinder,
-                enter = fadeIn() + slideInVertically { it },
-                exit = fadeOut() + slideOutVertically { it },
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .displayCutoutPadding()
-                    .padding(bottom = 16.dp)
-            ) {
-                val activeTab = if (pagerState.currentPage == 0) AppTab.HUB else AppTab.SETTINGS
-                FloatingNavDock(
-                    selectedTab = activeTab,
-                    onTabSelected = { target ->
-                        val pageIdx = if (target == AppTab.HUB) 0 else 1
-                        scope.launch { pagerState.animateScrollToPage(pageIdx) }
+            // Default home: HubScreen (no bottom nav dock, no swipe pager)
+            HubScreen(
+                config = config,
+                telemetry = telemetry,
+                onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
+                onSourceChanged = { src -> requestSourceSwitch(src) },
+                onOpenSettings = {
+                    settingsCategory = null
+                    showSettings = true
+                },
+                onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
+                onOpenViewfinder = {
+                    if (config.source == StreamSource.SCREEN) {
+                        requestSourceSwitch(StreamSource.SCREEN)
+                    } else {
+                        if (!telemetry.isStreaming) {
+                            service?.startTestCamera()
+                        }
+                        showViewfinder = true
                     }
+                },
+                onStopScreenShare = { service?.switchToCameraSource() }
+            )
+        }
+
+        // Hierarchical drill-down Settings overlay
+        AnimatedVisibility(
+            visible = showSettings && !showViewfinder,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            AmbientGlassBackdrop(modifier = Modifier.fillMaxSize()) {
+                SettingsScreen(
+                    config = config,
+                    telemetry = telemetry,
+                    selectedCategory = settingsCategory,
+                    onSelectCategory = { settingsCategory = it },
+                    onBack = {
+                        if (settingsCategory != null) {
+                            settingsCategory = null
+                        } else {
+                            showSettings = false
+                        }
+                    },
+                    onSourceChanged = { src -> requestSourceSwitch(src) },
+                    onDroidCamPortChanged = { p -> service?.updatePort(p) ?: false },
+                    onMdnsChanged = { enabled -> service?.updateMdnsEnabled(enabled) },
+                    onWebControlChanged = { en, p -> service?.updateWebControl(en, p) ?: false },
+                    onUpdateConfig = { transform -> service?.updateConfig(transform) }
                 )
             }
         }
 
+        // Explicit full-screen Viewfinder (never auto-opened on DroidCam connect)
         AnimatedVisibility(
             visible = showViewfinder,
             enter = fadeIn(),

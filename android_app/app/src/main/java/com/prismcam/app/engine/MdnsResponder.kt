@@ -61,6 +61,7 @@ class MdnsResponder(private val context: Context, private val streamPort: Int) {
                 start()
             }
             Log.i(TAG, "Started mDNS responder '$deviceName' on port $streamPort")
+            WireDiagnostics.log("mDNS", "Active as '$deviceName.$SERVICE_TYPE' port=$streamPort")
         } catch (e: Exception) {
             Log.w(TAG, "mDNS responder unavailable: ${e.message}")
             stop()
@@ -136,6 +137,7 @@ class MdnsResponder(private val context: Context, private val streamPort: Int) {
             val qtype = ((data[newOffset].toInt() and 0xFF) shl 8) or (data[newOffset + 1].toInt() and 0xFF)
             offset = newOffset + 4
             if ((qtype == 12 || qtype == 255) && name.equals(SERVICE_TYPE, ignoreCase = true)) {
+                WireDiagnostics.log("mDNS", "Query id=$id from ${packet.address.hostAddress}")
                 sendResponse(id, sock, packet)
                 return
             }

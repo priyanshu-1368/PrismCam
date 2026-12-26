@@ -166,7 +166,8 @@ class CameraStreamEngine(
                 sensorFramesCounter.set(0)
                 sensorFpsWindowStartMs.set(now)
                 if (isStreamingFrames) {
-                    Log.i(TAG, "Camera2 sensor: ${"%.1f".format(fps)} FPS (${activeVideoSize.width}x${activeVideoSize.height}, range=$activeFpsRange, hs=$isHighSpeedSession, hdr=$activeSessionHdr)")
+                    val msg = "Camera2 sensor: ${"%.1f".format(fps)} FPS (${activeVideoSize.width}x${activeVideoSize.height}, hs=$isHighSpeedSession, hdr=$activeSessionHdr)"
+                    Log.i(TAG, msg)
                 }
             }
         }
@@ -744,6 +745,12 @@ class CameraStreamEngine(
             availableLenses = cachedLenses
         )
         mainHandler.post { if (!isReleased.get()) onCapabilitiesChanged(caps) }
+        val aeStr = chars?.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)?.joinToString() ?: "none"
+        WireDiagnostics.setHardwareReport(
+            "Lens: $cameraId • AE FPS: [$aeStr]\n" +
+                "Limits @ ${cfg.activeWidth}x${cfg.activeHeight} (${codec.shortLabel}): Reg=${limits.regular} HS=${limits.highSpeed}\n" +
+                "HEVC=$cachedHevcSupported • HDR=$hdrOk ($hdrNote) • MinFocus=${"%.2f".format(activeMinFocusDistance)}D"
+        )
     }
 
     private fun createCaptureSessionOnThread(forceStandard: Boolean) {
@@ -867,6 +874,16 @@ class CameraStreamEngine(
             activeSessionHasPreview = false
         }
 
+        // HandyCam-proven ISP keep-alive consumer: when streaming H.264/HEVC headless
+        // (no TextureView preview attached) on standard non-HDR sessions, attach a tiny
+        // draining YUV_420_888 ImageReader so MediaTek/Realme/Xiaomi HALs start pushing
+        // frames into MediaCodec.createInputSurface() immediately!
+        if (useStream && streamCodec.isHardwareEncoded && !useHighSpeed && !actualHdr && !activeSessionHasPreview) {
+            createDummyConsumerReader(videoSize)?.surface?.let { if (it.isValid) targets.add(it) }
+        } else if (streamCodec.isHardwareEncoded) {
+            closeImageReaderOnThread()
+        }
+
         emitCapabilities(chars, device.id, streamCodec, actualHdr)
 
         if (targets.isEmpty()) {
@@ -886,6 +903,7 @@ class CameraStreamEngine(
                 sensorFramesCounter.set(0)
                 sensorFpsWindowStartMs.set(SystemClock.elapsedRealtime())
                 Log.i(TAG, "Session ready hs=$isHighSpeedSession hdr=$actualHdr targets=${targets.size}")
+                WireDiagnostics.log("CAM2", "Session ready id=${device.id} ${videoSize.width}x${videoSize.height}@${clampedFps} hs=$isHighSpeedSession hdr=$actualHdr preview=$activeSessionHasPreview targets=${targets.size}")
                 updateRepeatingRequestOnThread()
             }
 
@@ -934,6 +952,25 @@ class CameraStreamEngine(
         } catch (e: Exception) {
             Log.e(TAG, "createCaptureSession failed", e)
             if (useHighSpeed) createCaptureSessionOnThread(forceStandard = true)
+        }
+    }
+
+    private fun createDummyConsumerReader(size: Size): ImageReader? {
+        closeImageReaderOnThread()
+        return try {
+            val reader = ImageReader.newInstance(size.width.coerceAtLeast(320), size.height.coerceAtLeast(240), ImageFormat.YUV_420_888, 2)
+            synchronized(imageReaderLock) {
+                imageReader = reader
+                imageReaderClosed = false
+            }
+            reader.setOnImageAvailableListener({ r ->
+                val img = try { r.acquireLatestImage() } catch (_: Exception) { null }
+                if (img != null) safeCloseImage(img)
+            }, cameraHandler)
+            reader
+        } catch (e: Exception) {
+            WireDiagnostics.log("CAM2", "Dummy consumer ImageReader warning: ${e.message}")
+            null
         }
     }
 
@@ -1006,6 +1043,9 @@ class CameraStreamEngine(
         if (activeSessionWithStream) {
             if (activeSessionCodec?.isHardwareEncoded == true) {
                 activeEncoderSurface?.let { if (it.isValid) builder.addTarget(it) }
+                synchronized(imageReaderLock) {
+                    if (!imageReaderClosed) imageReader?.surface?.let { if (it.isValid) builder.addTarget(it) }
+                }
             } else if (activeSessionCodec == VideoCodec.MJPEG) {
                 synchronized(imageReaderLock) {
                     if (!imageReaderClosed) imageReader?.surface?.let { if (it.isValid) builder.addTarget(it) }

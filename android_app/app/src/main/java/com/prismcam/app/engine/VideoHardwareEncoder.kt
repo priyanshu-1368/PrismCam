@@ -141,19 +141,19 @@ class VideoHardwareEncoder(
                     start()
                 }
 
-                Log.i(
-                    TAG,
-                    "Started ${videoCodec.wireName} encoder via Tier ${attempt.tier} (${attempt.label}): " +
-                        "${evenW}x${evenH}@${safeFps}fps hdr=$isHdrActive bitrate=${currentBitrateBps / 1_000_000} Mbps"
-                )
+                val info = "${videoCodec.wireName} Tier ${attempt.tier} (${attempt.label}) ${evenW}x${evenH}@${safeFps}fps hdr=$isHdrActive ${currentBitrateBps / 1_000_000}Mbps"
+                WireDiagnostics.setActiveEncoderInfo(info)
+                WireDiagnostics.log("ENC", "Started $info")
                 return surface
             } catch (e: Exception) {
+                WireDiagnostics.log("ENC", "Tier ${attempt.tier} (${attempt.label}) failed: ${e.javaClass.simpleName}: ${e.message}")
                 Log.w(TAG, "Tier ${attempt.tier} (${attempt.label}) configure failed: ${e.javaClass.simpleName}: ${e.message}")
                 try { encoder?.release() } catch (_: Exception) {}
             }
         }
 
-        Log.e(TAG, "All 3 encoder tiers failed for ${videoCodec.wireName} ${evenW}x${evenH}@${safeFps}fps")
+        WireDiagnostics.setActiveEncoderInfo("ERROR: All 3 tiers failed")
+        WireDiagnostics.log("ENC", "ALL 3 tiers failed for ${videoCodec.wireName} ${evenW}x${evenH}@${safeFps}fps")
         return null
     }
 
@@ -321,7 +321,7 @@ class VideoHardwareEncoder(
                             }
                             codecConfig = combined
                             onCodecConfigReady(combined)
-                            Log.i(TAG, "Captured ${configuredCodec.wireName} CSD config (${combined.size} bytes)")
+                            WireDiagnostics.log("ENC", "Captured ${configuredCodec.wireName} CSD config (${combined.size}B) via FORMAT_CHANGED")
                         }
                     } catch (_: Exception) {
                     }
@@ -349,7 +349,7 @@ class VideoHardwareEncoder(
                             if (isConfig) {
                                 codecConfig = chunk
                                 onCodecConfigReady(chunk)
-                                Log.i(TAG, "Captured inline ${configuredCodec.wireName} config (${chunk.size} bytes)")
+                                WireDiagnostics.log("ENC", "Captured inline ${configuredCodec.wireName} CSD config (${chunk.size}B)")
                             } else {
                                 onEncodedChunk(chunk, ptsUs, isKey, latencyMs)
                             }
@@ -378,6 +378,7 @@ class VideoHardwareEncoder(
         configuredHeight = 0
         configuredHdr = false
         isHdrActive = false
+        WireDiagnostics.setActiveEncoderInfo("Idle (stopped)")
 
         if (t != null && t !== Thread.currentThread()) {
             try { t.join(400) } catch (_: InterruptedException) {}

@@ -240,6 +240,7 @@ data class StreamConfig(
     val jpegQuality: Int = 85,
     val hdrEnabled: Boolean = false,
     val port: Int = 4747,
+    val mdnsEnabled: Boolean = true,
     val webControlEnabled: Boolean = true,
     val webControlPort: Int = 8080,
     val landscapeLock: Boolean = false,
@@ -258,6 +259,7 @@ data class StreamConfig(
     val focusLocked: Boolean = false,
     val exposureLocked: Boolean = false,
     val pinchToZoomEnabled: Boolean = true,
+    val tapFocusReticleEnabled: Boolean = true,
     val zoomRatio: Float = 1.0f,
     val thermalWarningEnabled: Boolean = true,
     val connectionMode: ConnectionMode = ConnectionMode.WIFI_LAN

@@ -277,7 +277,7 @@ fun ViewfinderScreen(
         // Animated tap / lock focus reticle
         val density = LocalDensity.current
         AnimatedVisibility(
-            visible = focusReticle.visible && !config.oledSaverEnabled,
+            visible = focusReticle.visible && config.tapFocusReticleEnabled && !config.oledSaverEnabled,
             enter = fadeIn(tween(120)),
             exit = fadeOut(tween(240)),
             modifier = Modifier.offset {

@@ -8,6 +8,11 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.graphics.SurfaceTexture
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -29,6 +34,7 @@ import com.prismcam.app.engine.MdnsResponder
 import com.prismcam.app.engine.ScreenCaptureEngine
 import com.prismcam.app.engine.VideoHardwareEncoder
 import com.prismcam.app.engine.WebControlServer
+import com.prismcam.app.engine.WireDiagnostics
 import com.prismcam.app.model.FocusMode
 import com.prismcam.app.model.PrismThemeId
 import com.prismcam.app.model.StreamConfig
@@ -70,6 +76,9 @@ class PrismCamService : LifecycleService() {
     private lateinit var audioMonitor: AudioLevelMonitor
 
     private var serverMetricsJob: Job? = null
+    private var idleStopJob: Job? = null
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
 
@@ -176,14 +185,18 @@ class PrismCamService : LifecycleService() {
         mdnsResponder = MdnsResponder(this, _config.value.port)
 
         observeTelemetry()
+        registerNetworkCallback()
         cameraEngine.probeCapabilities(_config.value)
         syncServerMeta()
         streamServer.start()
-        mdnsResponder.start()
+        if (_config.value.mdnsEnabled) {
+            mdnsResponder.start()
+        }
         if (_config.value.webControlEnabled) {
             webServer.start()
             _telemetry.update { it.copy(isWebServerRunning = true) }
         }
+        WireDiagnostics.log("SVC", "PrismCamService v4.1 ready (DroidCam :${_config.value.port}, Web :${_config.value.webControlPort}, mDNS=${_config.value.mdnsEnabled})")
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -235,6 +248,8 @@ class PrismCamService : LifecycleService() {
     private fun handleClientCountChanged(totalVid: Int, encoded: Int, mjpeg: Int, audio: Int) {
         val cfg = _config.value
         if (totalVid > 0) {
+            idleStopJob?.cancel()
+            idleStopJob = null
             val activeCodec = when {
                 encoded > 0 -> clientCodecOverride?.takeIf { it.isHardwareEncoded }
                     ?: if (cfg.codec.isHardwareEncoded) cfg.codec else VideoCodec.H264
@@ -302,27 +317,12 @@ class PrismCamService : LifecycleService() {
                 )
             }
         } else {
-            clientCodecOverride = null
-            clientSizeOverride = null
-            clientFpsOverride = null
-            cameraEngine.setStreamingEnabled(false)
-            aacEncoder.stop()
-            audioMonitor.stop()
-            if (!isTestCameraActive) {
-                cameraEngine.stop()
-            }
-            if (cfg.source != StreamSource.SCREEN || !screenEngine.isRunning()) {
-                screenEngine.stop()
-                releaseLocks()
-                stopForeground(STOP_FOREGROUND_REMOVE)
-            }
+            // Immediate telemetry reset for UI accuracy, with a 1.5s graceful holdoff before
+            // tearing down Camera2/MediaCodec so rapid DroidCam reconnect handshakes never thrash.
             syncServerMeta(streamingOverride = false)
             _telemetry.update {
                 it.copy(
                     isStreaming = false,
-                    isCameraActive = isTestCameraActive,
-                    isScreenSharing = screenEngine.isRunning(),
-                    isHdrActive = false,
                     connectedClients = 0,
                     droidCamClients = 0,
                     audioClients = audio,
@@ -332,6 +332,35 @@ class PrismCamService : LifecycleService() {
                     latencyMs = 0,
                     statusMessage = if (isTestCameraActive) "PREVIEW" else "WAITING"
                 )
+            }
+            idleStopJob?.cancel()
+            idleStopJob = lifecycleScope.launch(Dispatchers.Main) {
+                delay(1500L)
+                if (streamServer.hasActiveVideoClients()) return@launch
+                WireDiagnostics.log("SVC", "Idle 1.5s — stopping Camera2 & encoder cleanly")
+                clientCodecOverride = null
+                clientSizeOverride = null
+                clientFpsOverride = null
+                cameraEngine.setStreamingEnabled(false)
+                aacEncoder.stop()
+                audioMonitor.stop()
+                if (!isTestCameraActive) {
+                    cameraEngine.stop()
+                }
+                val latestCfg = _config.value
+                if (latestCfg.source != StreamSource.SCREEN || !screenEngine.isRunning()) {
+                    screenEngine.stop()
+                    releaseLocks()
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+                _telemetry.update {
+                    it.copy(
+                        isCameraActive = isTestCameraActive,
+                        isScreenSharing = screenEngine.isRunning(),
+                        isHdrActive = false,
+                        statusMessage = if (isTestCameraActive) "PREVIEW" else "WAITING"
+                    )
+                }
             }
         }
     }
@@ -411,6 +440,8 @@ class PrismCamService : LifecycleService() {
         if (newPort !in 1024..65535) return false
         if (newPort == _config.value.port && streamServer.metrics.value.isRunning) return true
         _config.update { it.copy(port = newPort) }
+        idleStopJob?.cancel()
+        idleStopJob = null
         try { streamServer.release() } catch (_: Exception) {}
         try { mdnsResponder.stop() } catch (_: Exception) {}
         streamServer = createStreamServer(newPort)
@@ -418,9 +449,23 @@ class PrismCamService : LifecycleService() {
         observeServerMetrics()
         syncServerMeta(streamingOverride = false)
         streamServer.start()
-        mdnsResponder.start()
+        if (_config.value.mdnsEnabled) {
+            mdnsResponder.start()
+        }
+        WireDiagnostics.log("SVC", "DroidCam listener restarted on port $newPort (mDNS=${_config.value.mdnsEnabled})")
         _telemetry.update { it.copy(isServerRunning = true, connectedClients = 0, isStreaming = false) }
         return true
+    }
+
+    fun updateMdnsEnabled(enabled: Boolean) {
+        _config.update { it.copy(mdnsEnabled = enabled) }
+        if (enabled) {
+            mdnsResponder.start()
+        } else {
+            mdnsResponder.stop()
+            WireDiagnostics.log("mDNS", "Disabled by user")
+        }
+        syncServerMeta()
     }
 
     fun updateWebControl(enabled: Boolean, newPort: Int = _config.value.webControlPort): Boolean {
@@ -490,13 +535,38 @@ class PrismCamService : LifecycleService() {
         }
         lifecycleScope.launch {
             while (isActive) {
-                val ip = NetworkUtils.getLocalIpAddress()
-                if (ip != _telemetry.value.localIp) {
-                    _telemetry.update { it.copy(localIp = ip) }
-                }
-                delay(4000L)
+                refreshNetworkIp()
+                delay(15000L)
             }
         }
+    }
+
+    private fun registerNetworkCallback() {
+        try {
+            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) = refreshNetworkIp()
+                override fun onLost(network: Network) = refreshNetworkIp()
+                override fun onCapabilitiesChanged(network: Network, nc: NetworkCapabilities) = refreshNetworkIp()
+                override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) = refreshNetworkIp()
+            }
+            val request = NetworkRequest.Builder()
+                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .build()
+            cm.registerNetworkCallback(request, cb)
+            networkCallback = cb
+        } catch (e: Exception) {
+            WireDiagnostics.log("NET", "NetworkCallback unavailable: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cb = networkCallback ?: return
+        try {
+            connectivityManager?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {}
+        networkCallback = null
     }
 
     private fun handleRemoteControl(action: String, value: String?): Pair<Boolean, String> {
@@ -714,7 +784,7 @@ class PrismCamService : LifecycleService() {
         }
         return JSONObject().apply {
             put("app", "PrismCam")
-            put("version", "4.0")
+            put("version", "4.1")
             put("engine", "Camera2")
             put("deviceModel", tel.deviceModel)
             put("theme", cfg.theme.displayName)
@@ -762,6 +832,8 @@ class PrismCamService : LifecycleService() {
             put("oledSaverEnabled", cfg.oledSaverEnabled)
             put("micMuted", cfg.micMuted)
             put("droidCamPort", cfg.port)
+            put("mdnsEnabled", cfg.mdnsEnabled)
+            put("tapFocusReticleEnabled", cfg.tapFocusReticleEnabled)
             put("webControlPort", cfg.webControlPort)
             put("clientCount", tel.connectedClients)
             put("lastClientIp", tel.lastClientIp ?: JSONObject.NULL)
@@ -854,6 +926,8 @@ class PrismCamService : LifecycleService() {
     }
 
     fun stopAllSessions() {
+        idleStopJob?.cancel()
+        idleStopJob = null
         isTestCameraActive = false
         clientCodecOverride = null
         clientSizeOverride = null
@@ -948,7 +1022,11 @@ class PrismCamService : LifecycleService() {
     }
 
     fun refreshNetworkIp() {
-        _telemetry.update { it.copy(localIp = NetworkUtils.getLocalIpAddress()) }
+        val ip = NetworkUtils.getLocalIpAddress()
+        if (ip != _telemetry.value.localIp) {
+            _telemetry.update { it.copy(localIp = ip) }
+            WireDiagnostics.log("NET", "Local IP updated: $ip")
+        }
     }
 
     private fun promoteToForeground(isScreen: Boolean) {
@@ -997,7 +1075,7 @@ class PrismCamService : LifecycleService() {
         )
         val cfg = _config.value
         val ip = _telemetry.value.localIp
-        val title = if (isScreen) "PrismCam v4.0 • Screen Share" else "PrismCam v4.0 • Live (${cfg.codec.shortLabel})"
+        val title = if (isScreen) "PrismCam v4.1 • Screen Share" else "PrismCam v4.1 • Live (${cfg.codec.shortLabel})"
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setContentTitle(title)
@@ -1036,6 +1114,9 @@ class PrismCamService : LifecycleService() {
     }
 
     override fun onDestroy() {
+        idleStopJob?.cancel()
+        idleStopJob = null
+        unregisterNetworkCallback()
         releaseLocks()
         audioMonitor.release()
         aacEncoder.stop()
