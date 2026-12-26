@@ -249,7 +249,27 @@ fun ViewfinderScreen(
             modifier = Modifier.fillMaxSize()
         )
 
-        if (config.gridEnabled && !config.oledSaverEnabled) {
+        if (telemetry.isHdrActive) {
+            Box(
+                modifier = Modifier.fillMaxSize().background(Color(0xFF0A0C0B)),
+                contentAlignment = Alignment.Center
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        text = "HLG10 HDR Streaming Active",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = palette.accent
+                    )
+                    Text(
+                        text = "Local preview paused to keep 10-bit HDR pipeline stable",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                }
+            }
+        }
+
+        if (config.gridEnabled && !config.oledSaverEnabled && !telemetry.isHdrActive) {
             RuleOfThirdsGrid(modifier = Modifier.fillMaxSize())
         }
 
@@ -613,9 +633,9 @@ private fun ViewfinderHudOverlay(
                     )
                     Text(
                         text = if (telemetry.isStreaming) {
-                            "LIVE • ${config.codec.wireName} ${config.resolution.label} ${telemetry.activeFps} FPS"
+                            "LIVE • ${telemetry.activeCodec.shortLabel}${if (telemetry.isHdrActive) " HDR" else ""} ${config.resolutionLabel} ${telemetry.activeFps} FPS"
                         } else {
-                            "TEST • ${config.resolution.label}"
+                            "TEST • ${config.resolutionLabel}"
                         },
                         style = MaterialTheme.typography.labelMedium.tabular(),
                         color = palette.textPrimary,

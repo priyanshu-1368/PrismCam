@@ -16,6 +16,11 @@ enum class ConnectionMode(val label: String, val wireName: String) {
     USB_ADB("USB (ADB)", "usb")
 }
 
+enum class StreamSource(val label: String, val wireName: String) {
+    CAMERA("Camera", "camera"),
+    SCREEN("Screen Share", "screen")
+}
+
 enum class PrismThemeId(
     val displayName: String,
     val bgHex: Long,
@@ -105,79 +110,147 @@ enum class PrismThemeId(
         borderHex = 0xFF362430,
         accentHex = 0xFFF43F5E,
         accentTextHex = 0xFFFFFFFF
-    )
+    );
+
+    companion object {
+        fun fromNameOrNull(name: String?): PrismThemeId? {
+            if (name.isNullOrBlank()) return null
+            return entries.firstOrNull {
+                it.displayName.equals(name, ignoreCase = true) || it.name.equals(name, ignoreCase = true)
+            }
+        }
+    }
 }
 
 enum class StreamResolution(
     val label: String,
     val width: Int,
     val height: Int,
-    val defaultQuality: Int,
-    val usbOnly: Boolean,
-    val h264BitrateBps: Int
+    val suggestedMaxFps: Int
 ) {
-    HD_720("720p", 1280, 720, 88, false, 8_000_000),
-    FHD_1080("1080p", 1920, 1080, 88, false, 15_000_000),
-    QHD_1440("1440p", 2560, 1440, 88, true, 24_000_000),
-    UHD_4K("4K", 3840, 2160, 88, true, 32_000_000);
+    HD_720("720p", 1280, 720, 240),
+    FHD_1080("1080p", 1920, 1080, 120),
+    QHD_1440("1440p", 2560, 1440, 60),
+    UHD_4K("4K", 3840, 2160, 30);
 
     fun toLandscapeSize(): Size = Size(width, height)
+
+    companion object {
+        fun alignTo16(value: Int, minVal: Int = 320, maxVal: Int = 3840): Int {
+            val clamped = value.coerceIn(minVal, maxVal)
+            return ((clamped + 8) / 16) * 16
+        }
+
+        fun fromDimensions(w: Int, h: Int): StreamResolution? {
+            val lw = maxOf(w, h)
+            val lh = minOf(w, h)
+            return entries.firstOrNull { it.width == lw && it.height == lh }
+        }
+    }
 }
 
-enum class VideoCodec(val label: String, val wireName: String) {
-    H264("H.264 (Hardware)", "H264"),
-    MJPEG("MJPEG (Universal)", "MJPEG")
+enum class VideoCodec(
+    val label: String,
+    val shortLabel: String,
+    val wireName: String,
+    val droidCamPath: String,
+    val mimeType: String
+) {
+    H264("H.264 / AVC", "AVC", "AVC", "avc", "video/avc"),
+    HEVC("HEVC / H.265", "HEVC", "HEVC", "hevc", "video/hevc"),
+    MJPEG("MJPEG", "MJPEG", "MJPEG", "jpg", "");
+
+    val isHardwareEncoded: Boolean get() = this != MJPEG
+
+    companion object {
+        fun fromWire(raw: String?): VideoCodec {
+            return when (raw?.trim()?.lowercase()) {
+                "hevc", "h265", "h.265" -> HEVC
+                "mjpeg", "mjpg", "jpg", "jpeg" -> MJPEG
+                else -> H264
+            }
+        }
+    }
 }
 
-// Static crisp quality presets for MJPEG fallback (NEVER adaptive throttling)
-enum class QualityPreset(val label: String, val jpegQuality: Int) {
-    STANDARD("Standard", 82),
-    HIGH("High", 88),
-    ULTRA("Ultra", 92)
-}
-
-enum class H264BitratePreset(val mbps: Int, val label: String) {
+enum class BitratePreset(val mbps: Int, val label: String) {
+    AUTO(-1, "Auto"),
+    M8(8, "8M"),
     M16(16, "16M"),
     M28(28, "28M"),
     M45(45, "45M"),
     M60(60, "60M")
 }
 
-enum class FocusMode(val label: String) {
-    AUTO("Auto"),
-    TAP_LOCK("Tap + Lock"),
-    MANUAL("Pro Manual")
+enum class FocusMode(val label: String, val wireName: String) {
+    AUTO("Auto", "auto"),
+    TAP_LOCK("Tap + Lock", "tap_lock"),
+    MANUAL("Pro Manual", "manual");
+
+    companion object {
+        fun fromWire(raw: String?): FocusMode = when (raw?.lowercase()) {
+            "manual" -> MANUAL
+            "tap_lock", "lock" -> TAP_LOCK
+            else -> AUTO
+        }
+    }
 }
 
-enum class WhiteBalancePreset(val label: String, val awbMode: Int) {
-    AUTO("Auto", CaptureRequest.CONTROL_AWB_MODE_AUTO),
-    DAYLIGHT("Daylight", CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT),
-    CLOUDY("Cloudy", CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
-    TUNGSTEN("Tungsten", CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT),
-    FLUORESCENT("Fluorescent", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT),
-    WARM("Warm", CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT),
-    COOL("Cool", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT)
+enum class WhiteBalancePreset(val label: String, val wireName: String, val awbMode: Int) {
+    AUTO("Auto", "auto", CaptureRequest.CONTROL_AWB_MODE_AUTO),
+    DAYLIGHT("Daylight", "daylight", CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT),
+    CLOUDY("Cloudy", "cloudy", CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+    TUNGSTEN("Tungsten", "tungsten", CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT),
+    FLUORESCENT("Fluorescent", "fluorescent", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT),
+    WARM("Warm", "warm", CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT),
+    COOL("Cool", "cool", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT);
+
+    companion object {
+        fun fromWire(raw: String?): WhiteBalancePreset = when (raw?.lowercase()) {
+            "daylight" -> DAYLIGHT
+            "cloudy" -> CLOUDY
+            "tungsten", "incandescent", "warm" -> TUNGSTEN
+            "fluorescent", "cool" -> FLUORESCENT
+            else -> AUTO
+        }
+    }
 }
+
+@Immutable
+data class CameraLensInfo(
+    val id: String,
+    val displayName: String,
+    val facing: String,
+    val focalLengthLabel: String = "",
+    val supportsHlg10: Boolean = false
+)
 
 @Immutable
 data class StreamConfig(
     val theme: PrismThemeId = PrismThemeId.PRISM_LIME,
+    val source: StreamSource = StreamSource.CAMERA,
     val resolution: StreamResolution = StreamResolution.FHD_1080,
+    val useCustomResolution: Boolean = false,
+    val customWidth: Int = 1920,
+    val customHeight: Int = 1080,
     val targetFps: Int = 60,
     val codec: VideoCodec = VideoCodec.H264,
-    val h264BitrateMbps: Int = 28,
-    val qualityPreset: QualityPreset = QualityPreset.HIGH,
-    val jpegQuality: Int = 88,
+    val bitrateAuto: Boolean = false,
+    val bitrateMbps: Int = 28,
+    val jpegQuality: Int = 85,
+    val hdrEnabled: Boolean = false,
     val port: Int = 4747,
+    val webControlEnabled: Boolean = true,
+    val webControlPort: Int = 8080,
     val landscapeLock: Boolean = false,
+    val selectedCameraId: String = "back",
     val useFrontCamera: Boolean = false,
     val torchEnabled: Boolean = false,
     val gridEnabled: Boolean = false,
     val mirrorEnabled: Boolean = false,
     val oledSaverEnabled: Boolean = false,
     val micMuted: Boolean = true, // STRICTLY OFF by default on every launch
-    val audioSampleRate: Int = 48000,
-    val autoHideDockOnStream: Boolean = true,
+    val audioSampleRate: Int = 44100,
     val exposureEv: Float = 0f,
     val whiteBalance: WhiteBalancePreset = WhiteBalancePreset.AUTO,
     val focusMode: FocusMode = FocusMode.AUTO,
@@ -189,8 +262,26 @@ data class StreamConfig(
     val thermalWarningEnabled: Boolean = true,
     val connectionMode: ConnectionMode = ConnectionMode.WIFI_LAN
 ) {
-    val effectiveH264BitrateBps: Int
-        get() = h264BitrateMbps.coerceIn(16, 60) * 1_000_000
+    val activeWidth: Int
+        get() = if (useCustomResolution) StreamResolution.alignTo16(maxOf(customWidth, customHeight), 320, 3840) else resolution.width
+
+    val activeHeight: Int
+        get() = if (useCustomResolution) StreamResolution.alignTo16(minOf(customWidth, customHeight), 240, 2160) else resolution.height
+
+    val resolutionLabel: String
+        get() = if (useCustomResolution) "${activeWidth}x${activeHeight}" else resolution.label
+
+    fun effectiveBitrateBps(width: Int = activeWidth, height: Int = activeHeight, fps: Int = targetFps): Int {
+        return if (bitrateAuto) {
+            ((width.toLong() * height.toLong() * fps.coerceAtLeast(15)) / 6L)
+                .toInt()
+                .coerceIn(1_000_000, 65_000_000)
+        } else {
+            bitrateMbps.coerceIn(2, 65) * 1_000_000
+        }
+    }
+
+    fun toLandscapeSize(): Size = Size(activeWidth, activeHeight)
 }
 
 @Immutable
@@ -206,13 +297,18 @@ data class StreamTelemetry(
     val isStreaming: Boolean = false,
     val isTestCameraActive: Boolean = false,
     val isCameraActive: Boolean = false,
+    val isScreenSharing: Boolean = false,
     val isServerRunning: Boolean = false,
+    val isWebServerRunning: Boolean = false,
+    val isHdrActive: Boolean = false,
+    val activeCodec: VideoCodec = VideoCodec.H264,
+    val activeSource: StreamSource = StreamSource.CAMERA,
     val activeFps: Int = 0,
     val bitrateMbps: Float = 0f,
     val latencyMs: Int = 0,
     val connectedClients: Int = 0,
-    val h264Clients: Int = 0,
-    val mjpegClients: Int = 0,
+    val droidCamClients: Int = 0,
+    val audioClients: Int = 0,
     val lastClientIp: String? = null,
     val localIp: String = "0.0.0.0",
     val batteryPercent: Int = 100,
@@ -222,7 +318,15 @@ data class StreamTelemetry(
     val minFocusDistance: Float = 0f,
     val minZoomRatio: Float = 1.0f,
     val maxZoomRatio: Float = 4.0f,
-    val supportedResolutions: Set<StreamResolution> = setOf(StreamResolution.HD_720, StreamResolution.FHD_1080),
+    val regularMaxFps: Int = 60,
+    val highSpeedMaxFps: Int = 0,
+    val activeMaxFps: Int = 60,
+    val hdrSupported: Boolean = false,
+    val hevcSupported: Boolean = true,
+    val hdrStatusNote: String = "",
+    val availableLenses: List<CameraLensInfo> = emptyList(),
+    val screenWidth: Int = 1920,
+    val screenHeight: Int = 1080,
     val audioLevel: Float = 0f,
     val waveformBars: List<Float> = List(24) { 0.08f },
     val exposureRange: ExposureRangeInfo = ExposureRangeInfo(),
@@ -231,10 +335,14 @@ data class StreamTelemetry(
     val isThermalWarning: Boolean
         get() = temperatureC >= 42.0f || batteryPercent <= 10
 
-    fun streamUrl(port: Int, mode: ConnectionMode, codec: VideoCodec = VideoCodec.H264): String {
+    fun droidCamUrl(port: Int, mode: ConnectionMode, codec: VideoCodec): String {
         val host = if (mode == ConnectionMode.USB_ADB) "127.0.0.1" else localIp
-        val path = if (codec == VideoCodec.H264) "/h264" else "/video"
-        return "http://$host:$port$path"
+        return "http://$host:$port/v5/video/${codec.droidCamPath}"
+    }
+
+    fun webControlUrl(webPort: Int, mode: ConnectionMode): String {
+        val host = if (mode == ConnectionMode.USB_ADB) "127.0.0.1" else localIp
+        return "http://$host:$webPort"
     }
 }
 

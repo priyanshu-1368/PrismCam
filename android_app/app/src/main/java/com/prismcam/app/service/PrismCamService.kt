@@ -7,6 +7,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.graphics.SurfaceTexture
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -20,19 +21,26 @@ import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.prismcam.app.MainActivity
 import com.prismcam.app.PrismCamApp
+import com.prismcam.app.engine.AacAudioEncoder
 import com.prismcam.app.engine.AudioLevelMonitor
 import com.prismcam.app.engine.CameraStreamEngine
-import com.prismcam.app.engine.MjpegHttpServer
-import com.prismcam.app.model.ConnectionMode
+import com.prismcam.app.engine.DroidCamStreamServer
+import com.prismcam.app.engine.MdnsResponder
+import com.prismcam.app.engine.ScreenCaptureEngine
+import com.prismcam.app.engine.VideoHardwareEncoder
+import com.prismcam.app.engine.WebControlServer
 import com.prismcam.app.model.FocusMode
+import com.prismcam.app.model.PrismThemeId
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamResolution
+import com.prismcam.app.model.StreamSource
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.model.VideoCodec
 import com.prismcam.app.model.WhiteBalancePreset
 import com.prismcam.app.util.BatteryMonitor
 import com.prismcam.app.util.NetworkUtils
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -41,6 +49,8 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
 
 class PrismCamService : LifecycleService() {
 
@@ -50,24 +60,28 @@ class PrismCamService : LifecycleService() {
 
     private val binder = LocalBinder()
 
-    private lateinit var httpServer: MjpegHttpServer
+    private lateinit var videoEncoder: VideoHardwareEncoder
     private lateinit var cameraEngine: CameraStreamEngine
+    private lateinit var screenEngine: ScreenCaptureEngine
+    private lateinit var aacEncoder: AacAudioEncoder
+    private lateinit var streamServer: DroidCamStreamServer
+    private lateinit var webServer: WebControlServer
+    private lateinit var mdnsResponder: MdnsResponder
     private lateinit var audioMonitor: AudioLevelMonitor
 
+    private var serverMetricsJob: Job? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
-    @Volatile
-    private var isTestCameraActive = false
-    @Volatile
-    private var lastAudioEmitMs = 0L
-    @Volatile
-    private var clientSizeOverride: Size? = null
-    @Volatile
-    private var clientFpsOverride: Int? = null
-    @Volatile
-    private var lastHintedCodec: VideoCodec? = null
 
-    private val _config = MutableStateFlow(StreamConfig(micMuted = true)) // Mic OFF by default
+    @Volatile private var isTestCameraActive = false
+    @Volatile private var lastAudioEmitMs = 0L
+    @Volatile private var clientCodecOverride: VideoCodec? = null
+    @Volatile private var clientSizeOverride: Size? = null
+    @Volatile private var clientFpsOverride: Int? = null
+    @Volatile private var cachedProjectionCode: Int = 0
+    @Volatile private var cachedProjectionData: Intent? = null
+
+    private val _config = MutableStateFlow(StreamConfig(micMuted = true)) // Strictly OFF by default
     val config: StateFlow<StreamConfig> = _config.asStateFlow()
 
     private val _telemetry = MutableStateFlow(
@@ -78,17 +92,28 @@ class PrismCamService : LifecycleService() {
     override fun onCreate() {
         super.onCreate()
 
-        httpServer = createHttpServer(_config.value.port)
+        videoEncoder = VideoHardwareEncoder(
+            onEncodedChunk = { bytes, _, isKey, latencyMs ->
+                streamServer.publishEncodedFrame(bytes, isKey, latencyMs)
+            },
+            onCodecConfigReady = { _ -> }
+        )
+
         audioMonitor = AudioLevelMonitor(this).apply { setMuted(true) }
+
+        aacEncoder = AacAudioEncoder(
+            onConfigReady = { _ -> },
+            onEncodedAudio = { bytes, _ ->
+                streamServer.publishAudioFrame(bytes)
+            }
+        )
+
         cameraEngine = CameraStreamEngine(
             context = this,
-            hasH264Consumers = { httpServer.hasH264Clients() },
-            hasMjpegConsumers = { httpServer.hasMjpegClients() },
+            videoEncoder = videoEncoder,
+            hasMjpegConsumers = { streamServer.hasMjpegClients() },
             onEncodedMjpeg = { jpeg, latencyMs ->
-                httpServer.publishFrame(jpeg, latencyMs)
-            },
-            onEncodedH264 = { bytes, isKey, latencyMs ->
-                httpServer.publishH264Chunk(bytes, isKey, latencyMs)
+                streamServer.publishMjpegFrame(jpeg, latencyMs)
             },
             onCapabilitiesChanged = { caps ->
                 _telemetry.update {
@@ -98,15 +123,67 @@ class PrismCamService : LifecycleService() {
                         minFocusDistance = caps.minFocusDistance,
                         minZoomRatio = caps.minZoomRatio,
                         maxZoomRatio = caps.maxZoomRatio,
-                        supportedResolutions = caps.supportedResolutions
+                        regularMaxFps = caps.regularMaxFps,
+                        highSpeedMaxFps = caps.highSpeedMaxFps,
+                        activeMaxFps = maxOf(caps.regularMaxFps, caps.highSpeedMaxFps),
+                        hdrSupported = caps.hdrSupported,
+                        hevcSupported = caps.hevcSupported,
+                        hdrStatusNote = caps.hdrStatusNote,
+                        isHdrActive = caps.isHdrActive,
+                        availableLenses = caps.availableLenses
                     )
+                }
+                syncServerMeta()
+            }
+        )
+
+        screenEngine = ScreenCaptureEngine(
+            context = this,
+            videoEncoder = videoEncoder,
+            hasMjpegConsumers = { streamServer.hasMjpegClients() },
+            onEncodedMjpeg = { jpeg, latencyMs ->
+                streamServer.publishMjpegFrame(jpeg, latencyMs)
+            },
+            onProjectionStopped = {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    cachedProjectionCode = 0
+                    cachedProjectionData = null
+                    if (_config.value.source == StreamSource.SCREEN) {
+                        _config.update { it.copy(source = StreamSource.CAMERA) }
+                        if (streamServer.hasActiveVideoClients()) {
+                            handleClientCountChanged(
+                                streamServer.metrics.value.connectedClients,
+                                streamServer.metrics.value.encodedClients,
+                                streamServer.metrics.value.mjpegClients,
+                                streamServer.metrics.value.audioClients
+                            )
+                        } else {
+                            videoEncoder.stop()
+                            aacEncoder.stop()
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                        }
+                        _telemetry.update { it.copy(isScreenSharing = false, activeSource = StreamSource.CAMERA) }
+                    }
                 }
             }
         )
 
-        observeTelemetryStreams()
+        val (dispW, dispH) = screenEngine.getDisplaySize()
+        _telemetry.update { it.copy(screenWidth = dispW, screenHeight = dispH) }
+
+        streamServer = createStreamServer(_config.value.port)
+        webServer = createWebServer(_config.value.webControlPort)
+        mdnsResponder = MdnsResponder(this, _config.value.port)
+
+        observeTelemetry()
+        cameraEngine.probeCapabilities(_config.value)
         syncServerMeta()
-        httpServer.start()
+        streamServer.start()
+        mdnsResponder.start()
+        if (_config.value.webControlEnabled) {
+            webServer.start()
+            _telemetry.update { it.copy(isWebServerRunning = true) }
+        }
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -122,78 +199,133 @@ class PrismCamService : LifecycleService() {
         return START_STICKY
     }
 
-    private fun handleClientCountChanged(total: Int, h264: Int, mjpeg: Int) {
-        if (total > 0) {
-            if (!hasCameraPermission()) {
+    private fun createStreamServer(port: Int): DroidCamStreamServer = DroidCamStreamServer(
+        port = port,
+        onClientCountChanged = { totalVid, encoded, mjpeg, audio ->
+            lifecycleScope.launch(Dispatchers.Main) {
+                handleClientCountChanged(totalVid, encoded, mjpeg, audio)
+            }
+        },
+        onStreamRequestHint = { reqCodec, reqSize, reqFps ->
+            clientCodecOverride = reqCodec
+            if (reqSize != null) clientSizeOverride = reqSize
+            if (reqFps != null) clientFpsOverride = reqFps.coerceIn(15, 240)
+        },
+        onRequestKeyFrame = {
+            videoEncoder.requestKeyFrame()
+        },
+        getCodecConfig = {
+            videoEncoder.codecConfig
+        },
+        getAudioConfig = {
+            aacEncoder.audioConfig
+        },
+        onRemoteControl = { action, value ->
+            handleRemoteControl(action, value).first
+        }
+    )
+
+    private fun createWebServer(port: Int): WebControlServer = WebControlServer(
+        context = this,
+        port = port,
+        getStateJson = { buildWebStateJson() },
+        onControl = { action, value -> handleRemoteControl(action, value) }
+    )
+
+    private fun handleClientCountChanged(totalVid: Int, encoded: Int, mjpeg: Int, audio: Int) {
+        val cfg = _config.value
+        if (totalVid > 0) {
+            val activeCodec = when {
+                encoded > 0 -> clientCodecOverride?.takeIf { it.isHardwareEncoded }
+                    ?: if (cfg.codec.isHardwareEncoded) cfg.codec else VideoCodec.H264
+                mjpeg > 0 -> VideoCodec.MJPEG
+                else -> cfg.codec
+            }
+
+            if (cfg.source == StreamSource.SCREEN && cachedProjectionData != null) {
+                isTestCameraActive = false
+                cameraEngine.stop()
+                promoteToForeground(isScreen = true)
+                acquireLocks()
+                if (!screenEngine.isRunning()) {
+                    screenEngine.start(cachedProjectionCode, cachedProjectionData!!, cfg, activeCodec)
+                }
+                startAudioIfNeeded(audio, isScreen = true)
+                syncServerMeta(streamingOverride = true, codecOverride = activeCodec)
                 _telemetry.update {
                     it.copy(
-                        connectedClients = total,
-                        h264Clients = h264,
-                        mjpegClients = mjpeg,
-                        statusMessage = "NO CAMERA PERMISSION"
+                        isStreaming = true,
+                        isScreenSharing = screenEngine.isRunning(),
+                        isCameraActive = false,
+                        activeSource = StreamSource.SCREEN,
+                        activeCodec = activeCodec,
+                        connectedClients = totalVid,
+                        droidCamClients = streamServer.metrics.value.droidCamClients,
+                        audioClients = audio,
+                        statusMessage = "SCREEN LIVE"
                     )
                 }
                 return
             }
 
-            isTestCameraActive = false
-            promoteToForeground()
-            acquireLocks()
-            val cfg = _config.value
-            // Strictly H.264 dual-surface (no ImageReader!) whenever an H.264 client is attached;
-            // MJPEG ImageReader(maxImages = 2) ONLY when MJPEG-only clients are connected.
-            val activeCodec = when {
-                h264 > 0 -> VideoCodec.H264
-                mjpeg > 0 -> VideoCodec.MJPEG
-                else -> lastHintedCodec ?: cfg.codec
+            if (!hasCameraPermission()) {
+                _telemetry.update { it.copy(connectedClients = totalVid, statusMessage = "NO CAMERA PERMISSION") }
+                return
             }
-            val sizeOverride = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode)
-            val fpsOverride = clientFpsOverride
+
+            isTestCameraActive = false
+            screenEngine.stop()
+            promoteToForeground(isScreen = false)
+            acquireLocks()
             cameraEngine.setStreamingEnabled(true)
             cameraEngine.start(
                 config = cfg,
                 withStream = true,
                 streamCodec = activeCodec,
-                sizeOverride = sizeOverride,
-                fpsOverride = fpsOverride
+                sizeOverride = clientSizeOverride,
+                fpsOverride = clientFpsOverride
             )
-            if (!cfg.micMuted) {
-                audioMonitor.setMuted(false)
-                audioMonitor.start()
-            }
+            startAudioIfNeeded(audio, isScreen = false)
             syncServerMeta(streamingOverride = true, codecOverride = activeCodec)
-
             _telemetry.update {
                 it.copy(
                     isStreaming = true,
                     isTestCameraActive = false,
                     isCameraActive = true,
-                    connectedClients = total,
-                    h264Clients = h264,
-                    mjpegClients = mjpeg,
+                    isScreenSharing = false,
+                    activeSource = StreamSource.CAMERA,
+                    activeCodec = activeCodec,
+                    connectedClients = totalVid,
+                    droidCamClients = streamServer.metrics.value.droidCamClients,
+                    audioClients = audio,
                     statusMessage = "LIVE"
                 )
             }
         } else {
+            clientCodecOverride = null
             clientSizeOverride = null
             clientFpsOverride = null
-            lastHintedCodec = null
             cameraEngine.setStreamingEnabled(false)
-            syncServerMeta(streamingOverride = false)
+            aacEncoder.stop()
+            audioMonitor.stop()
             if (!isTestCameraActive) {
                 cameraEngine.stop()
-                audioMonitor.stop()
             }
-            releaseLocks()
-            stopForeground(STOP_FOREGROUND_REMOVE)
-
+            if (cfg.source != StreamSource.SCREEN || !screenEngine.isRunning()) {
+                screenEngine.stop()
+                releaseLocks()
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            }
+            syncServerMeta(streamingOverride = false)
             _telemetry.update {
                 it.copy(
                     isStreaming = false,
                     isCameraActive = isTestCameraActive,
+                    isScreenSharing = screenEngine.isRunning(),
+                    isHdrActive = false,
                     connectedClients = 0,
-                    h264Clients = 0,
-                    mjpegClients = 0,
+                    droidCamClients = 0,
+                    audioClients = audio,
                     lastClientIp = null,
                     activeFps = 0,
                     bitrateMbps = 0f,
@@ -204,57 +336,131 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    private fun clampClientSizeOverride(requested: Size?, mode: ConnectionMode): Size? {
-        requested ?: return null
-        val w = maxOf(requested.width, requested.height)
-        val h = minOf(requested.width, requested.height)
-        return if (mode == ConnectionMode.WIFI_LAN && (w > 1920 || h > 1080)) {
-            Size(1920, 1080)
+    private fun startAudioIfNeeded(audioClients: Int, isScreen: Boolean) {
+        val cfg = _config.value
+        val hasMicPerm = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (!cfg.micMuted && hasMicPerm) {
+            audioMonitor.setMuted(false)
+            audioMonitor.start()
         } else {
-            Size(w, h)
+            audioMonitor.setMuted(true)
+            audioMonitor.stop()
+        }
+        val shouldStreamAac = audioClients > 0 && ((isScreen && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) || (!cfg.micMuted && hasMicPerm))
+        if (shouldStreamAac) {
+            aacEncoder.start(mediaProjection = screenEngine.getProjection(), useDeviceAudio = isScreen)
+        } else {
+            aacEncoder.stop()
         }
     }
 
-    private fun createHttpServer(port: Int): MjpegHttpServer = MjpegHttpServer(
-        port = port,
-        onClientCountChanged = { total, h264, mjpeg ->
-            lifecycleScope.launch(Dispatchers.Main) {
-                handleClientCountChanged(total, h264, mjpeg)
-            }
-        },
-        onRemoteControl = { action, value ->
-            handleRemoteControl(action, value)
-        },
-        onH264ClientJoined = {
-            cameraEngine.requestKeyFrame()
-        },
-        onStreamRequestHint = { isH264, reqSize, reqFps ->
-            lastHintedCodec = if (isH264) VideoCodec.H264 else VideoCodec.MJPEG
-            if (reqSize != null) clientSizeOverride = reqSize
-            if (reqFps != null) clientFpsOverride = reqFps.coerceIn(15, 60)
+    fun startScreenShareWithProjection(resultCode: Int, data: Intent) {
+        cachedProjectionCode = resultCode
+        cachedProjectionData = data
+        isTestCameraActive = false
+        cameraEngine.stop()
+        _config.update { it.copy(source = StreamSource.SCREEN, hdrEnabled = false, oledSaverEnabled = false) }
+        val cfg = _config.value
+        promoteToForeground(isScreen = true)
+        acquireLocks()
+        val ok = screenEngine.start(resultCode, data, cfg, cfg.codec)
+        if (ok && streamServer.hasAudioClients()) {
+            startAudioIfNeeded(streamServer.metrics.value.audioClients, isScreen = true)
         }
-    )
+        _telemetry.update {
+            it.copy(
+                isScreenSharing = ok,
+                isCameraActive = false,
+                activeSource = if (ok) StreamSource.SCREEN else StreamSource.CAMERA,
+                statusMessage = if (ok) "SCREEN READY" else "WAITING"
+            )
+        }
+        if (!ok) {
+            cachedProjectionCode = 0
+            cachedProjectionData = null
+            _config.update { it.copy(source = StreamSource.CAMERA) }
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        syncServerMeta()
+    }
 
-    private var serverMetricsJob: kotlinx.coroutines.Job? = null
+    fun switchToCameraSource() {
+        screenEngine.stop()
+        cachedProjectionCode = 0
+        cachedProjectionData = null
+        _config.update { it.copy(source = StreamSource.CAMERA) }
+        _telemetry.update { it.copy(isScreenSharing = false, activeSource = StreamSource.CAMERA) }
+        if (streamServer.hasActiveVideoClients() && hasCameraPermission()) {
+            handleClientCountChanged(
+                streamServer.metrics.value.connectedClients,
+                streamServer.metrics.value.encodedClients,
+                streamServer.metrics.value.mjpegClients,
+                streamServer.metrics.value.audioClients
+            )
+        } else {
+            releaseLocks()
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        cameraEngine.probeCapabilities(_config.value)
+        syncServerMeta()
+    }
+
+    fun hasScreenProjectionConsent(): Boolean = cachedProjectionData != null
+
+    fun updatePort(newPort: Int): Boolean {
+        if (newPort !in 1024..65535) return false
+        if (newPort == _config.value.port && streamServer.metrics.value.isRunning) return true
+        _config.update { it.copy(port = newPort) }
+        try { streamServer.release() } catch (_: Exception) {}
+        try { mdnsResponder.stop() } catch (_: Exception) {}
+        streamServer = createStreamServer(newPort)
+        mdnsResponder = MdnsResponder(this, newPort)
+        observeServerMetrics()
+        syncServerMeta(streamingOverride = false)
+        streamServer.start()
+        mdnsResponder.start()
+        _telemetry.update { it.copy(isServerRunning = true, connectedClients = 0, isStreaming = false) }
+        return true
+    }
+
+    fun updateWebControl(enabled: Boolean, newPort: Int = _config.value.webControlPort): Boolean {
+        if (newPort !in 1024..65535) return false
+        if (newPort == _config.value.port) return false // keep isolated from DroidCam video port
+        val portChanged = newPort != _config.value.webControlPort
+        _config.update { it.copy(webControlEnabled = enabled, webControlPort = newPort) }
+        if (!enabled) {
+            webServer.stop()
+            _telemetry.update { it.copy(isWebServerRunning = false) }
+        } else if (portChanged || !webServer.isRunning) {
+            try { webServer.release() } catch (_: Exception) {}
+            webServer = createWebServer(newPort)
+            webServer.start()
+            _telemetry.update { it.copy(isWebServerRunning = true) }
+        }
+        syncServerMeta()
+        return true
+    }
 
     private fun observeServerMetrics() {
         serverMetricsJob?.cancel()
         serverMetricsJob = lifecycleScope.launch {
-            httpServer.metrics.collectLatest { m ->
-                _telemetry.update { current ->
+            streamServer.metrics.collectLatest { m ->
+                _telemetry.update { cur ->
                     val live = m.connectedClients > 0
-                    current.copy(
+                    cur.copy(
                         isServerRunning = m.isRunning,
                         connectedClients = m.connectedClients,
-                        h264Clients = m.h264Clients,
-                        mjpegClients = m.mjpegClients,
-                        lastClientIp = if (live) m.lastClientIp else null,
+                        droidCamClients = m.droidCamClients,
+                        audioClients = m.audioClients,
+                        lastClientIp = if (live || m.audioClients > 0) m.lastClientIp else null,
                         activeFps = if (live) m.servedFps else 0,
                         bitrateMbps = if (live) m.bitrateMbps else 0f,
                         latencyMs = if (live) m.latencyMs else 0,
                         isStreaming = live,
                         statusMessage = when {
+                            live && _config.value.source == StreamSource.SCREEN -> "SCREEN LIVE"
                             live -> "LIVE"
+                            screenEngine.isRunning() -> "SCREEN READY"
                             isTestCameraActive -> "PREVIEW"
                             else -> "WAITING"
                         }
@@ -264,50 +470,24 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    fun updatePort(newPort: Int): Boolean {
-        val valid = newPort in 1024..65535
-        if (!valid) return false
-        if (newPort == _config.value.port && httpServer.metrics.value.isRunning) return true
-        _config.update { it.copy(port = newPort) }
-        try {
-            httpServer.release()
-        } catch (_: Exception) {
-        }
-        httpServer = createHttpServer(newPort)
-        syncServerMeta(streamingOverride = false)
+    private fun observeTelemetry() {
         observeServerMetrics()
-        httpServer.start()
-        _telemetry.update { it.copy(isServerRunning = true, connectedClients = 0, isStreaming = false) }
-        return true
-    }
-
-    private fun observeTelemetryStreams() {
-        observeServerMetrics()
-
         lifecycleScope.launch {
             audioMonitor.state.collectLatest { audio ->
                 val now = System.currentTimeMillis()
                 if (now - lastAudioEmitMs < 1000L) return@collectLatest
                 lastAudioEmitMs = now
-                _telemetry.update {
-                    it.copy(audioLevel = audio.level, waveformBars = audio.bars)
-                }
+                _telemetry.update { it.copy(audioLevel = audio.level, waveformBars = audio.bars) }
             }
         }
-
         lifecycleScope.launch {
-            BatteryMonitor.observe(this@PrismCamService).collectLatest { battery ->
+            BatteryMonitor.observe(this@PrismCamService).collectLatest { bat ->
                 _telemetry.update {
-                    it.copy(
-                        batteryPercent = battery.percent,
-                        isCharging = battery.isCharging,
-                        temperatureC = battery.temperatureC
-                    )
+                    it.copy(batteryPercent = bat.percent, isCharging = bat.isCharging, temperatureC = bat.temperatureC)
                 }
                 syncServerMeta()
             }
         }
-
         lifecycleScope.launch {
             while (isActive) {
                 val ip = NetworkUtils.getLocalIpAddress()
@@ -319,242 +499,387 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    private fun handleRemoteControl(action: String, value: String?): Boolean {
+    private fun handleRemoteControl(action: String, value: String?): Pair<Boolean, String> {
         return when (action) {
             "flip" -> {
                 lifecycleScope.launch(Dispatchers.Main) {
-                    updateConfig { it.copy(useFrontCamera = !it.useFrontCamera, torchEnabled = false, focusLocked = false) }
+                    val cur = _config.value
+                    val nextFront = !cur.useFrontCamera
+                    val lensId = _telemetry.value.availableLenses.firstOrNull {
+                        it.facing == if (nextFront) "front" else "back"
+                    }?.id ?: if (nextFront) "front" else "back"
+                    updateConfig { it.copy(useFrontCamera = nextFront, selectedCameraId = lensId, torchEnabled = false, focusLocked = false) }
                 }
-                true
+                true to "Camera flipped"
+            }
+            "lens" -> {
+                val id = value ?: return false to "Missing lens ID"
+                lifecycleScope.launch(Dispatchers.Main) {
+                    val lens = _telemetry.value.availableLenses.firstOrNull { it.id == id }
+                    updateConfig {
+                        it.copy(
+                            selectedCameraId = id,
+                            useFrontCamera = lens?.facing == "front",
+                            torchEnabled = if (lens?.facing == "front") false else it.torchEnabled
+                        )
+                    }
+                }
+                true to "Lens updated"
             }
             "flash", "torch" -> {
                 lifecycleScope.launch(Dispatchers.Main) {
                     updateConfig { it.copy(torchEnabled = !it.torchEnabled) }
                 }
-                true
+                true to "Torch toggled"
             }
             "mirror" -> {
                 lifecycleScope.launch(Dispatchers.Main) {
                     updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) }
                 }
-                true
-            }
-            "oled" -> {
-                lifecycleScope.launch(Dispatchers.Main) {
-                    updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) }
-                }
-                true
-            }
-            "zoom_in" -> {
-                lifecycleScope.launch(Dispatchers.Main) {
-                    val cur = _config.value.zoomRatio
-                    val maxZ = _telemetry.value.maxZoomRatio
-                    setZoomRatio((cur + 0.25f).coerceAtMost(maxZ))
-                }
-                true
-            }
-            "zoom_out" -> {
-                lifecycleScope.launch(Dispatchers.Main) {
-                    val cur = _config.value.zoomRatio
-                    val minZ = _telemetry.value.minZoomRatio
-                    setZoomRatio((cur - 0.25f).coerceAtLeast(minZ))
-                }
-                true
-            }
-            "zoom" -> {
-                val z = value?.toFloatOrNull() ?: return false
-                lifecycleScope.launch(Dispatchers.Main) {
-                    val minZ = _telemetry.value.minZoomRatio
-                    val maxZ = _telemetry.value.maxZoomRatio
-                    setZoomRatio(z.coerceIn(minZ, maxZ))
-                }
-                true
-            }
-            "ev" -> {
-                val ev = value?.toFloatOrNull() ?: return false
-                lifecycleScope.launch(Dispatchers.Main) {
-                    updateConfig { it.copy(exposureEv = ev.coerceIn(-2.0f, 2.0f)) }
-                }
-                true
-            }
-            "wb" -> {
-                val preset = when (value?.lowercase()) {
-                    "daylight" -> WhiteBalancePreset.DAYLIGHT
-                    "cloudy" -> WhiteBalancePreset.CLOUDY
-                    "tungsten", "warm" -> WhiteBalancePreset.TUNGSTEN
-                    "fluorescent", "cool" -> WhiteBalancePreset.FLUORESCENT
-                    else -> WhiteBalancePreset.AUTO
-                }
-                lifecycleScope.launch(Dispatchers.Main) {
-                    updateConfig { it.copy(whiteBalance = preset) }
-                }
-                true
-            }
-            "fps" -> {
-                val f = value?.toIntOrNull()?.let {
-                    when {
-                        it >= 50 -> 60
-                        it >= 28 -> 30
-                        else -> 24
-                    }
-                } ?: return false
-                lifecycleScope.launch(Dispatchers.Main) {
-                    updateConfig { it.copy(targetFps = f) }
-                }
-                true
+                true to "Mirror toggled"
             }
             "rotate" -> {
                 lifecycleScope.launch(Dispatchers.Main) {
                     updateConfig { it.copy(landscapeLock = !it.landscapeLock) }
                 }
-                true
+                true to "Rotation toggled"
+            }
+            "oled" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) }
+                }
+                true to "OLED blackout toggled"
+            }
+            "mic" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(micMuted = !it.micMuted) }
+                }
+                true to "Microphone toggled"
             }
             "af" -> {
                 lifecycleScope.launch(Dispatchers.Main) {
                     updateConfig { it.copy(focusMode = FocusMode.AUTO, focusLocked = false) }
                     tapToFocus(0.5f, 0.5f, false)
                 }
-                true
+                true to "Auto focus triggered"
             }
-            "focus" -> {
-                val dist = value?.toFloatOrNull() ?: return false
+            "zoom" -> {
+                val z = value?.toFloatOrNull() ?: return false to "Invalid zoom"
+                lifecycleScope.launch(Dispatchers.Main) { setZoomRatio(z) }
+                true to "Zoom ${String.format("%.2fx", z)}"
+            }
+            "ev" -> {
+                val ev = value?.toFloatOrNull() ?: return false to "Invalid EV"
                 lifecycleScope.launch(Dispatchers.Main) {
-                    updateConfig { it.copy(focusMode = FocusMode.MANUAL, manualFocusNormalized = dist.coerceIn(0f, 1f)) }
+                    updateConfig { it.copy(exposureEv = ev.coerceIn(-2.0f, 2.0f)) }
                 }
-                true
+                true to "Exposure updated"
             }
-            else -> false
+            "wb" -> {
+                val preset = WhiteBalancePreset.fromWire(value)
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(whiteBalance = preset) }
+                }
+                true to "WB: ${preset.label}"
+            }
+            "focus_mode" -> {
+                val fm = FocusMode.fromWire(value)
+                lifecycleScope.launch(Dispatchers.Main) { updateConfig { it.copy(focusMode = fm) } }
+                true to "Focus: ${fm.label}"
+            }
+            "manual_focus", "focus" -> {
+                val d = value?.toFloatOrNull() ?: return false to "Invalid focus"
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(focusMode = FocusMode.MANUAL, manualFocusNormalized = d.coerceIn(0f, 1f)) }
+                }
+                true to "Manual focus updated"
+            }
+            "theme" -> {
+                val t = PrismThemeId.fromNameOrNull(value) ?: return false to "Unknown theme"
+                lifecycleScope.launch(Dispatchers.Main) { updateConfig { it.copy(theme = t) } }
+                true to "Theme: ${t.displayName}"
+            }
+            "source" -> {
+                return if (value.equals("screen", ignoreCase = true)) {
+                    if (cachedProjectionData != null) {
+                        lifecycleScope.launch(Dispatchers.Main) {
+                            startScreenShareWithProjection(cachedProjectionCode, cachedProjectionData!!)
+                        }
+                        true to "Switched to Screen Share"
+                    } else {
+                        false to "Tap Screen Share on your phone to grant Android consent"
+                    }
+                } else {
+                    lifecycleScope.launch(Dispatchers.Main) { switchToCameraSource() }
+                    true to "Switched to Camera"
+                }
+            }
+            "codec" -> {
+                val nextCodec = VideoCodec.fromWire(value)
+                if (nextCodec == VideoCodec.HEVC && !_telemetry.value.hevcSupported) {
+                    return false to "HEVC not supported on this device"
+                }
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig {
+                        it.copy(
+                            codec = nextCodec,
+                            hdrEnabled = if (nextCodec == VideoCodec.HEVC) it.hdrEnabled else false
+                        )
+                    }
+                }
+                true to "Codec: ${nextCodec.label}"
+            }
+            "bitrate_auto" -> {
+                val auto = value.equals("true", ignoreCase = true) || value == "1"
+                lifecycleScope.launch(Dispatchers.Main) { updateConfig { it.copy(bitrateAuto = auto) } }
+                true to if (auto) "Bitrate: Auto" else "Bitrate: Manual"
+            }
+            "bitrate_mbps" -> {
+                val mbps = value?.toIntOrNull()?.coerceIn(2, 60) ?: return false to "Invalid bitrate"
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(bitrateAuto = false, bitrateMbps = mbps) }
+                }
+                true to "Bitrate: ${mbps} Mbps"
+            }
+            "jpeg_quality" -> {
+                val q = value?.toIntOrNull()?.coerceIn(50, 100) ?: return false to "Invalid quality"
+                lifecycleScope.launch(Dispatchers.Main) { updateConfig { it.copy(jpegQuality = q) } }
+                true to "JPEG Quality: $q%"
+            }
+            "hdr" -> {
+                val enable = value.equals("true", ignoreCase = true) || value == "1"
+                if (enable && (!_telemetry.value.hdrSupported || _config.value.source == StreamSource.SCREEN)) {
+                    return false to _telemetry.value.hdrStatusNote.ifEmpty { "HDR unavailable" }
+                }
+                lifecycleScope.launch(Dispatchers.Main) { updateConfig { it.copy(hdrEnabled = enable) } }
+                true to if (enable) "HLG10 HDR enabled" else "HDR disabled"
+            }
+            "resolution" -> {
+                val parts = value?.lowercase()?.split("x") ?: return false to "Invalid resolution"
+                val rw = parts.getOrNull(0)?.toIntOrNull() ?: return false to "Invalid width"
+                val rh = parts.getOrNull(1)?.toIntOrNull() ?: return false to "Invalid height"
+                val alignedW = StreamResolution.alignTo16(maxOf(rw, rh), 320, 3840)
+                val alignedH = StreamResolution.alignTo16(minOf(rw, rh), 240, 2160)
+                val preset = StreamResolution.fromDimensions(alignedW, alignedH)
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig {
+                        if (preset != null) {
+                            it.copy(resolution = preset, useCustomResolution = false, customWidth = alignedW, customHeight = alignedH)
+                        } else {
+                            it.copy(useCustomResolution = true, customWidth = alignedW, customHeight = alignedH)
+                        }
+                    }
+                }
+                true to "Resolution: ${alignedW}x${alignedH}"
+            }
+            "fps" -> {
+                val f = value?.toIntOrNull() ?: return false to "Invalid FPS"
+                val clamped = f.coerceIn(15, _telemetry.value.activeMaxFps.coerceAtLeast(30))
+                lifecycleScope.launch(Dispatchers.Main) { updateConfig { it.copy(targetFps = clamped) } }
+                true to "Target FPS: $clamped"
+            }
+            "restart" -> {
+                lifecycleScope.launch(Dispatchers.Main) { restartActiveStream() }
+                true to "Stream restarted"
+            }
+            else -> false to "Unknown action: $action"
         }
+    }
+
+    private fun restartActiveStream() {
+        val cfg = _config.value
+        if (cfg.source == StreamSource.SCREEN && cachedProjectionData != null) {
+            screenEngine.start(cachedProjectionCode, cachedProjectionData!!, cfg, cfg.codec)
+        } else if (streamServer.hasActiveVideoClients() && hasCameraPermission()) {
+            cameraEngine.start(cfg, withStream = true, streamCodec = cfg.codec, forceReconfigure = true)
+        } else if (isTestCameraActive && hasCameraPermission()) {
+            cameraEngine.start(cfg, withStream = false, forceReconfigure = true)
+        }
+        syncServerMeta()
+    }
+
+    private fun buildWebStateJson(): String {
+        val cfg = _config.value
+        val tel = _telemetry.value
+        val lensesArr = JSONArray().apply {
+            for (l in tel.availableLenses) {
+                put(JSONObject().apply {
+                    put("id", l.id)
+                    put("displayName", l.displayName)
+                    put("facing", l.facing)
+                    put("focalLengthLabel", l.focalLengthLabel)
+                    put("supportsHlg10", l.supportsHlg10)
+                })
+            }
+        }
+        return JSONObject().apply {
+            put("app", "PrismCam")
+            put("version", "4.0")
+            put("engine", "Camera2")
+            put("deviceModel", tel.deviceModel)
+            put("theme", cfg.theme.displayName)
+            put("isStreaming", tel.isStreaming)
+            put("isHdrActive", tel.isHdrActive)
+            put("statusMessage", tel.statusMessage)
+            put("source", cfg.source.wireName)
+            put("codec", cfg.codec.droidCamPath)
+            put("codecLabel", cfg.codec.shortLabel)
+            put("bitrateAuto", cfg.bitrateAuto)
+            put("bitrateMbps", cfg.bitrateMbps)
+            put("bitrateMbpsLive", tel.bitrateMbps.toDouble())
+            put("jpegQuality", cfg.jpegQuality)
+            put("hdrEnabled", cfg.hdrEnabled)
+            put("hdrSupported", tel.hdrSupported)
+            put("hevcSupported", tel.hevcSupported)
+            put("hdrStatusNote", tel.hdrStatusNote)
+            put("width", if (cfg.source == StreamSource.SCREEN) tel.screenWidth else cfg.activeWidth)
+            put("height", if (cfg.source == StreamSource.SCREEN) tel.screenHeight else cfg.activeHeight)
+            put("resolutionLabel", if (cfg.source == StreamSource.SCREEN) "${tel.screenWidth}x${tel.screenHeight}" else cfg.resolutionLabel)
+            put("targetFps", cfg.targetFps)
+            put("activeFps", tel.activeFps)
+            put("regularMaxFps", tel.regularMaxFps)
+            put("highSpeedMaxFps", tel.highSpeedMaxFps)
+            put("activeMaxFps", tel.activeMaxFps)
+            put("latencyMs", tel.latencyMs)
+            put("batteryPercent", tel.batteryPercent)
+            put("isCharging", tel.isCharging)
+            put("temperatureC", tel.temperatureC.toDouble())
+            put("availableLenses", lensesArr)
+            put("activeCameraId", cfg.selectedCameraId)
+            put("useFrontCamera", cfg.useFrontCamera)
+            put("zoomRatio", cfg.zoomRatio.toDouble())
+            put("minZoomRatio", tel.minZoomRatio.toDouble())
+            put("maxZoomRatio", tel.maxZoomRatio.toDouble())
+            put("exposureEv", cfg.exposureEv.toDouble())
+            put("whiteBalance", cfg.whiteBalance.wireName)
+            put("focusMode", cfg.focusMode.wireName)
+            put("manualFocusNormalized", cfg.manualFocusNormalized.toDouble())
+            put("minFocusDistance", tel.minFocusDistance.toDouble())
+            put("torchEnabled", cfg.torchEnabled)
+            put("hasTorch", tel.hasTorch)
+            put("mirrorEnabled", cfg.mirrorEnabled)
+            put("landscapeLock", cfg.landscapeLock)
+            put("oledSaverEnabled", cfg.oledSaverEnabled)
+            put("micMuted", cfg.micMuted)
+            put("droidCamPort", cfg.port)
+            put("webControlPort", cfg.webControlPort)
+            put("clientCount", tel.connectedClients)
+            put("lastClientIp", tel.lastClientIp ?: JSONObject.NULL)
+        }.toString()
     }
 
     private fun syncServerMeta(streamingOverride: Boolean? = null, codecOverride: VideoCodec? = null) {
         val cfg = _config.value
         val tel = _telemetry.value
-        val effectiveSize = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode)
-            ?: cfg.resolution.toLandscapeSize()
-        httpServer.updateStatusMeta(
-            codec = (codecOverride ?: cfg.codec).wireName,
-            width = effectiveSize.width,
-            height = effectiveSize.height,
-            targetFps = clientFpsOverride ?: cfg.targetFps,
-            mode = cfg.connectionMode.wireName,
-            batteryPercent = tel.batteryPercent,
-            micActive = !cfg.micMuted,
-            isStreaming = streamingOverride ?: httpServer.hasActiveClients(),
-            zoom = cfg.zoomRatio,
-            ev = cfg.exposureEv,
-            flash = cfg.torchEnabled,
-            mirror = cfg.mirrorEnabled,
-            oled = cfg.oledSaverEnabled,
-            wb = cfg.whiteBalance.label,
-            focusMode = cfg.focusMode.label,
-            maxZoom = tel.maxZoomRatio
-        )
-    }
-
-    private fun hasCameraPermission(): Boolean =
-        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
-
-    private fun currentActiveStreamCodec(): VideoCodec = when {
-        httpServer.hasH264Clients() -> VideoCodec.H264
-        httpServer.hasMjpegClients() -> VideoCodec.MJPEG
-        else -> _config.value.codec
-    }
-
-    fun startTestCamera() {
-        if (!hasCameraPermission() || httpServer.hasActiveClients()) return
-        isTestCameraActive = true
-        cameraEngine.setStreamingEnabled(false)
-        cameraEngine.start(_config.value, withStream = false)
-        _telemetry.update {
-            it.copy(isTestCameraActive = true, isCameraActive = true, statusMessage = "PREVIEW")
-        }
-    }
-
-    fun stopTestCamera() {
-        isTestCameraActive = false
-        if (!httpServer.hasActiveClients()) {
-            cameraEngine.setStreamingEnabled(false)
-            cameraEngine.stop()
-            audioMonitor.stop()
+        val json = buildWebStateJson()
+        streamServer.updateMeta(json, tel.batteryPercent, cfg.webControlPort)
+        if (streamingOverride != null || codecOverride != null) {
             _telemetry.update {
-                it.copy(isTestCameraActive = false, isCameraActive = false, statusMessage = "WAITING")
-            }
-        }
-    }
-
-    fun attachPreviewView(textureView: TextureView?) {
-        cameraEngine.attachPreviewView(textureView)
-        if (textureView != null && (httpServer.hasActiveClients() || isTestCameraActive)) {
-            if (!cameraEngine.isBound() && hasCameraPermission()) {
-                val cfg = _config.value
-                cameraEngine.start(
-                    config = cfg,
-                    withStream = httpServer.hasActiveClients(),
-                    streamCodec = currentActiveStreamCodec(),
-                    sizeOverride = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode),
-                    fpsOverride = clientFpsOverride
+                it.copy(
+                    isStreaming = streamingOverride ?: it.isStreaming,
+                    activeCodec = codecOverride ?: cfg.codec
                 )
             }
         }
     }
 
-    fun detachPreviewView(textureView: TextureView) {
-        cameraEngine.detachPreviewView(textureView)
+    private fun hasCameraPermission(): Boolean =
+        ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
+
+    fun startTestCamera() {
+        if (!hasCameraPermission() || streamServer.hasActiveVideoClients() || _config.value.source == StreamSource.SCREEN) return
+        isTestCameraActive = true
+        cameraEngine.setStreamingEnabled(false)
+        cameraEngine.start(_config.value, withStream = false)
+        _telemetry.update { it.copy(isTestCameraActive = true, isCameraActive = true, statusMessage = "PREVIEW") }
     }
 
+    fun stopTestCamera() {
+        isTestCameraActive = false
+        if (!streamServer.hasActiveVideoClients()) {
+            cameraEngine.setStreamingEnabled(false)
+            cameraEngine.stop()
+            audioMonitor.stop()
+            _telemetry.update { it.copy(isTestCameraActive = false, isCameraActive = false, statusMessage = "WAITING") }
+        }
+    }
+
+    fun attachPreviewView(textureView: TextureView?) {
+        cameraEngine.attachPreviewView(textureView)
+        if (textureView != null && _config.value.source == StreamSource.CAMERA &&
+            (streamServer.hasActiveVideoClients() || isTestCameraActive) &&
+            !cameraEngine.isBound() && hasCameraPermission()
+        ) {
+            cameraEngine.start(
+                config = _config.value,
+                withStream = streamServer.hasActiveVideoClients(),
+                streamCodec = clientCodecOverride ?: _config.value.codec,
+                sizeOverride = clientSizeOverride,
+                fpsOverride = clientFpsOverride
+            )
+        }
+    }
+
+    fun detachPreviewView(textureView: TextureView) = cameraEngine.detachPreviewView(textureView)
+    fun onPreviewSurfaceAvailable(tv: TextureView, st: SurfaceTexture, w: Int, h: Int) = cameraEngine.onPreviewSurfaceAvailable(tv, st, w, h)
+    fun onPreviewSurfaceSizeChanged(tv: TextureView, w: Int, h: Int) = cameraEngine.onPreviewSurfaceSizeChanged(tv, w, h)
+    fun onPreviewSurfaceDestroyed(st: SurfaceTexture) = cameraEngine.onPreviewSurfaceDestroyed(st)
+
     fun onUiResume(textureView: TextureView?) {
-        if (!httpServer.hasActiveClients() && !isTestCameraActive) {
+        if (_config.value.source == StreamSource.SCREEN) return
+        if (!streamServer.hasActiveVideoClients() && !isTestCameraActive) {
             cameraEngine.stop()
             return
         }
         if (!hasCameraPermission()) return
-        if (textureView != null) {
-            cameraEngine.attachPreviewView(textureView)
-        }
+        if (textureView != null) cameraEngine.attachPreviewView(textureView)
         if (!cameraEngine.isBound()) {
-            val cfg = _config.value
             cameraEngine.start(
-                config = cfg,
-                withStream = httpServer.hasActiveClients(),
-                streamCodec = currentActiveStreamCodec(),
-                sizeOverride = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode),
+                config = _config.value,
+                withStream = streamServer.hasActiveVideoClients(),
+                streamCodec = clientCodecOverride ?: _config.value.codec,
+                sizeOverride = clientSizeOverride,
                 fpsOverride = clientFpsOverride
             )
         }
     }
 
     fun onUiStop() {
-        if (!httpServer.hasActiveClients()) {
+        if (!streamServer.hasActiveVideoClients()) {
             isTestCameraActive = false
             cameraEngine.stop()
             audioMonitor.stop()
-            _telemetry.update {
-                it.copy(isTestCameraActive = false, isCameraActive = false, statusMessage = "WAITING")
-            }
+            _telemetry.update { it.copy(isTestCameraActive = false, isCameraActive = false, statusMessage = "WAITING") }
         }
     }
 
     fun stopAllSessions() {
         isTestCameraActive = false
+        clientCodecOverride = null
         clientSizeOverride = null
         clientFpsOverride = null
-        lastHintedCodec = null
+        cachedProjectionCode = 0
+        cachedProjectionData = null
+        screenEngine.stop()
         cameraEngine.setStreamingEnabled(false)
         cameraEngine.stop()
+        aacEncoder.stop()
         audioMonitor.stop()
         releaseLocks()
-        httpServer.stop()
-        httpServer.start()
+        streamServer.stop()
+        streamServer.start()
         stopForeground(STOP_FOREGROUND_REMOVE)
+        _config.update { it.copy(source = StreamSource.CAMERA) }
         _telemetry.update {
             it.copy(
                 isStreaming = false,
                 isTestCameraActive = false,
                 isCameraActive = false,
+                isScreenSharing = false,
+                isHdrActive = false,
                 connectedClients = 0,
-                h264Clients = 0,
-                mjpegClients = 0,
+                droidCamClients = 0,
+                audioClients = 0,
                 lastClientIp = null,
                 activeFps = 0,
                 bitrateMbps = 0f,
@@ -565,46 +890,47 @@ class PrismCamService : LifecycleService() {
     }
 
     fun updateConfig(transform: (StreamConfig) -> StreamConfig) {
-        var updated = transform(_config.value)
-        // Enforce strict Wi-Fi 1080p60 cap
-        if (updated.connectionMode == ConnectionMode.WIFI_LAN && updated.resolution.usbOnly) {
-            updated = updated.copy(resolution = StreamResolution.FHD_1080, targetFps = 60)
-        }
+        val old = _config.value
+        val updated = transform(old)
         _config.value = updated
 
-        audioMonitor.setMuted(updated.micMuted)
-        if (!updated.micMuted && httpServer.hasActiveClients()) {
-            audioMonitor.start()
-        } else {
-            audioMonitor.stop()
+        val isScreen = updated.source == StreamSource.SCREEN
+        if (old.selectedCameraId != updated.selectedCameraId ||
+            old.useFrontCamera != updated.useFrontCamera ||
+            old.activeWidth != updated.activeWidth ||
+            old.activeHeight != updated.activeHeight ||
+            old.codec != updated.codec
+        ) {
+            cameraEngine.probeCapabilities(updated)
         }
 
-        syncServerMeta()
-        if (httpServer.hasActiveClients() || isTestCameraActive) {
+        if (streamServer.hasActiveVideoClients() || isScreen) {
+            startAudioIfNeeded(streamServer.metrics.value.audioClients, isScreen = isScreen)
+        } else {
+            audioMonitor.setMuted(updated.micMuted)
+            if (updated.micMuted) audioMonitor.stop()
+        }
+
+        if (isScreen && screenEngine.isRunning()) {
+            val codecOrFpsChanged = old.codec != updated.codec || old.targetFps != updated.targetFps
+            if (codecOrFpsChanged && cachedProjectionData != null) {
+                screenEngine.start(cachedProjectionCode, cachedProjectionData!!, updated, updated.codec)
+            } else if (old.bitrateAuto != updated.bitrateAuto || old.bitrateMbps != updated.bitrateMbps) {
+                videoEncoder.setBitrate(updated.effectiveBitrateBps(screenEngine.activeWidth, screenEngine.activeHeight, updated.targetFps))
+            }
+        } else if (!isScreen && (streamServer.hasActiveVideoClients() || isTestCameraActive)) {
             if (cameraEngine.isBound()) {
                 cameraEngine.updateLiveConfig(updated)
             } else if (hasCameraPermission()) {
                 cameraEngine.start(
                     config = updated,
-                    withStream = httpServer.hasActiveClients(),
-                    streamCodec = currentActiveStreamCodec(),
-                    sizeOverride = clampClientSizeOverride(clientSizeOverride, updated.connectionMode),
-                    fpsOverride = clientFpsOverride
+                    withStream = streamServer.hasActiveVideoClients(),
+                    streamCodec = updated.codec
                 )
             }
         }
-    }
 
-    fun onPreviewSurfaceAvailable(tv: TextureView, st: android.graphics.SurfaceTexture, w: Int, h: Int) {
-        cameraEngine.onPreviewSurfaceAvailable(tv, st, w, h)
-    }
-
-    fun onPreviewSurfaceSizeChanged(tv: TextureView, w: Int, h: Int) {
-        cameraEngine.onPreviewSurfaceSizeChanged(tv, w, h)
-    }
-
-    fun onPreviewSurfaceDestroyed(st: android.graphics.SurfaceTexture) {
-        cameraEngine.onPreviewSurfaceDestroyed(st)
+        syncServerMeta()
     }
 
     fun setZoomRatio(ratio: Float) {
@@ -614,26 +940,29 @@ class PrismCamService : LifecycleService() {
     }
 
     fun tapToFocus(normX: Float, normY: Float, lockAeAf: Boolean = false) {
-        if (cameraEngine.isBound()) {
-            cameraEngine.tapToFocus(normX, normY, lockAeAf)
-        }
+        if (cameraEngine.isBound()) cameraEngine.tapToFocus(normX, normY, lockAeAf)
     }
 
     fun refreshNetworkIp() {
         _telemetry.update { it.copy(localIp = NetworkUtils.getLocalIpAddress()) }
     }
 
-    private fun promoteToForeground() {
-        val notification = buildNotification()
+    private fun promoteToForeground(isScreen: Boolean) {
+        val notification = buildNotification(isScreen)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val baseType = if (isScreen) {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            } else {
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+            }
             val hasMic = !_config.value.micMuted && ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.RECORD_AUDIO
             ) == PackageManager.PERMISSION_GRANTED
             val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMic) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                baseType
             }
             startForeground(NOTIFICATION_ID, notification, serviceType)
         } else {
@@ -641,7 +970,7 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    private fun buildNotification(): Notification {
+    private fun buildNotification(isScreen: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this, 0, Intent(this, MainActivity::class.java),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -653,11 +982,11 @@ class PrismCamService : LifecycleService() {
         )
         val cfg = _config.value
         val ip = _telemetry.value.localIp
-        val path = if (cfg.codec.wireName == "H264") "/h264" else "/video"
+        val title = if (isScreen) "PrismCam v4.0 • Screen Share" else "PrismCam v4.0 • Live (${cfg.codec.shortLabel})"
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("PrismCam v3.4 • Live (${cfg.codec.wireName})")
-            .setContentText("http://$ip:${cfg.port}$path")
+            .setContentTitle(title)
+            .setContentText("DroidCam: $ip:${cfg.port} • Web: :${cfg.webControlPort}")
             .setColor(cfg.theme.accentHex.toInt())
             .setOngoing(true)
             .setContentIntent(openIntent)
@@ -673,7 +1002,6 @@ class PrismCamService : LifecycleService() {
                 ?.apply { setReferenceCounted(false) }
         }
         if (wakeLock?.isHeld == false) wakeLock?.acquire(6 * 60 * 60 * 1000L)
-
         if (wifiLock == null) {
             val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
             @Suppress("DEPRECATION")
@@ -682,28 +1010,26 @@ class PrismCamService : LifecycleService() {
             } else {
                 WifiManager.WIFI_MODE_FULL_HIGH_PERF
             }
-            wifiLock = wm?.createWifiLock(lockMode, "PrismCam::WifiLock")
-                ?.apply { setReferenceCounted(false) }
+            wifiLock = wm?.createWifiLock(lockMode, "PrismCam::WifiLock")?.apply { setReferenceCounted(false) }
         }
         if (wifiLock?.isHeld == false) wifiLock?.acquire()
     }
 
     private fun releaseLocks() {
-        try {
-            if (wakeLock?.isHeld == true) wakeLock?.release()
-        } catch (_: Exception) {
-        }
-        try {
-            if (wifiLock?.isHeld == true) wifiLock?.release()
-        } catch (_: Exception) {
-        }
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        try { if (wifiLock?.isHeld == true) wifiLock?.release() } catch (_: Exception) {}
     }
 
     override fun onDestroy() {
         releaseLocks()
         audioMonitor.release()
+        aacEncoder.stop()
+        screenEngine.stop()
         cameraEngine.release()
-        httpServer.release()
+        videoEncoder.stop()
+        mdnsResponder.stop()
+        webServer.release()
+        streamServer.release()
         super.onDestroy()
     }
 

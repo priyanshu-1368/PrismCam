@@ -1,28 +1,11 @@
-# PrismCam
+# PrismCam Android
 .gradle/
 **/build/
 *.iml
 .idea/
 local.properties
 .DS_Store
-__pycache__/
-*.py[cod]
-*.venv/
-.venv/
-venv/
 captures/
 *.jks
 *.keystore
-
-# PC Client, Driver & Installer Build Artifacts (do NOT ignore pc_client/assets/)
-pc_client/adb_bin/
-pc_client/installer/Output/
-installer_out/
-build/
-dist/
-build_driver_x64/
-build_driver_x86/
-PrismCam-Portable/
-release_bundle/
-*.spec
-prismcam_portable_config.json
+*.patch

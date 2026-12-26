@@ -8,6 +8,7 @@ import android.content.Intent
 import android.content.ServiceConnection
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.media.projection.MediaProjectionManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
@@ -68,6 +69,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import com.prismcam.app.model.AppTab
 import com.prismcam.app.model.StreamConfig
+import com.prismcam.app.model.StreamSource
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.service.PrismCamService
 import com.prismcam.app.ui.components.AmbientGlassBackdrop
@@ -186,6 +188,36 @@ private fun PrismCamRoot(
             ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
     }
 
+    val screenCaptureLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val data = result.data
+        if (result.resultCode == Activity.RESULT_OK && data != null) {
+            service?.startScreenShareWithProjection(result.resultCode, data)
+            showViewfinder = false
+            Toast.makeText(context, "Screen Share ready on DroidCam port", Toast.LENGTH_SHORT).show()
+        } else {
+            Toast.makeText(context, "Screen Share permission cancelled", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    fun requestSourceSwitch(target: StreamSource) {
+        if (target == StreamSource.SCREEN) {
+            if (service?.hasScreenProjectionConsent() == true) {
+                service.updateConfig { it.copy(source = StreamSource.SCREEN, hdrEnabled = false) }
+            } else {
+                val mp = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as? MediaProjectionManager
+                if (mp != null) {
+                    screenCaptureLauncher.launch(mp.createScreenCaptureIntent())
+                } else {
+                    Toast.makeText(context, "MediaProjection unavailable on this device", Toast.LENGTH_SHORT).show()
+                }
+            }
+        } else {
+            service?.switchToCameraSource()
+        }
+    }
+
     LaunchedEffect(Unit) {
         if (!hasCameraPermission) {
             permissionLauncher.launch(requiredPermissions)
@@ -199,10 +231,6 @@ private fun PrismCamRoot(
     val config by configFlow.collectAsState()
     val telemetry by telemetryFlow.collectAsState()
 
-    // Back Button Fix:
-    //  - Viewfinder -> returns cleanly to Hub (never exits app!)
-    //  - Settings (page 1) -> slides back to Hub (page 0)
-    //  - Hub (page 0) -> safe double-back-to-exit (or moveTaskToBack if actively streaming)
     BackHandler {
         when {
             showViewfinder -> {
@@ -217,14 +245,14 @@ private fun PrismCamRoot(
                 val now = System.currentTimeMillis()
                 if (now - lastBackPressMs < 2000L) {
                     val act = context as? Activity
-                    if (telemetry.isStreaming) {
+                    if (telemetry.isStreaming || telemetry.isScreenSharing) {
                         act?.moveTaskToBack(true)
                     } else {
                         act?.finish()
                     }
                 } else {
                     lastBackPressMs = now
-                    val msg = if (telemetry.isStreaming) {
+                    val msg = if (telemetry.isStreaming || telemetry.isScreenSharing) {
                         "Press back again to run in background"
                     } else {
                         "Press back again to exit"
@@ -235,8 +263,8 @@ private fun PrismCamRoot(
         }
     }
 
-    LaunchedEffect(telemetry.isStreaming) {
-        if (telemetry.isStreaming && !previousStreamingState) {
+    LaunchedEffect(telemetry.isStreaming, config.source) {
+        if (telemetry.isStreaming && !previousStreamingState && config.source == StreamSource.CAMERA) {
             showViewfinder = true
         } else if (!telemetry.isStreaming && previousStreamingState) {
             service?.updateConfig { it.copy(oledSaverEnabled = false) }
@@ -247,13 +275,13 @@ private fun PrismCamRoot(
 
     LaunchedEffect(service, showViewfinder, activePreviewView) {
         val svc = service ?: return@LaunchedEffect
-        if (showViewfinder) {
+        if (showViewfinder && config.source == StreamSource.CAMERA) {
             activePreviewView?.let { svc.attachPreviewView(it) }
         }
     }
 
-    LaunchedEffect(telemetry.isStreaming, telemetry.isTestCameraActive, config.oledSaverEnabled) {
-        onKeepScreenAwake(telemetry.isStreaming || telemetry.isTestCameraActive || config.oledSaverEnabled)
+    LaunchedEffect(telemetry.isStreaming, telemetry.isTestCameraActive, telemetry.isScreenSharing, config.oledSaverEnabled) {
+        onKeepScreenAwake(telemetry.isStreaming || telemetry.isTestCameraActive || telemetry.isScreenSharing || config.oledSaverEnabled)
     }
 
     DisposableEffect(Unit) {
@@ -261,12 +289,11 @@ private fun PrismCamRoot(
     }
 
     Box(modifier = Modifier.fillMaxSize().background(palette.bg)) {
-        if (!hasCameraPermission) {
+        if (!hasCameraPermission && config.source == StreamSource.CAMERA) {
             PermissionRequiredCard { permissionLauncher.launch(requiredPermissions) }
             return@Box
         }
 
-        // Swipe + Click Frosted Glass Hub <-> Settings Pager
         AmbientGlassBackdrop(modifier = Modifier.fillMaxSize()) {
             HorizontalPager(
                 state = pagerState,
@@ -277,18 +304,26 @@ private fun PrismCamRoot(
                         config = config,
                         telemetry = telemetry,
                         onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
+                        onSourceChanged = { src -> requestSourceSwitch(src) },
                         onPortChanged = { newPort -> service?.updatePort(newPort) ?: false },
                         onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
                         onRefreshIp = { service?.refreshNetworkIp() },
                         onTestCamera = {
-                            service?.startTestCamera()
-                            showViewfinder = true
-                        }
+                            if (config.source == StreamSource.SCREEN) {
+                                requestSourceSwitch(StreamSource.SCREEN)
+                            } else {
+                                service?.startTestCamera()
+                                showViewfinder = true
+                            }
+                        },
+                        onStopScreenShare = { service?.switchToCameraSource() }
                     )
                 } else {
                     SettingsScreen(
                         config = config,
                         telemetry = telemetry,
+                        onSourceChanged = { src -> requestSourceSwitch(src) },
+                        onWebControlChanged = { en, p -> service?.updateWebControl(en, p) ?: false },
                         onUpdateConfig = { transform -> service?.updateConfig(transform) }
                     )
                 }
@@ -314,7 +349,6 @@ private fun PrismCamRoot(
             }
         }
 
-        // Fullscreen Live Camera Viewfinder overlay when streaming or testing camera
         AnimatedVisibility(
             visible = showViewfinder,
             enter = fadeIn(),
@@ -356,7 +390,12 @@ private fun PrismCamRoot(
                 onZoomChange = { ratio -> service?.setZoomRatio(ratio) },
                 onToggleTorch = { service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) } },
                 onFlipCamera = {
-                    service?.updateConfig { it.copy(useFrontCamera = !it.useFrontCamera, torchEnabled = false, focusLocked = false) }
+                    service?.updateConfig {
+                        val nextFront = !it.useFrontCamera
+                        val lensId = telemetry.availableLenses.firstOrNull { l -> l.facing == if (nextFront) "front" else "back" }?.id
+                            ?: if (nextFront) "front" else "back"
+                        it.copy(useFrontCamera = nextFront, selectedCameraId = lensId, torchEnabled = false, focusLocked = false)
+                    }
                 },
                 onToggleGrid = { service?.updateConfig { it.copy(gridEnabled = !it.gridEnabled) } },
                 onToggleMirror = { service?.updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) } },
@@ -373,10 +412,7 @@ private fun PrismCamRoot(
 private fun PermissionRequiredCard(onRequestPermissions: () -> Unit) {
     val palette = LocalPrismColors.current
     AmbientGlassBackdrop {
-        Box(
-            modifier = Modifier.fillMaxSize().padding(24.dp),
-            contentAlignment = Alignment.Center
-        ) {
+        Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
             BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(24.dp)) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
