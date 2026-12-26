@@ -33,10 +33,7 @@ targets:
       - path: PrismCam
         excludes:
           - Resources/web_control/**
-          - Resources/Assets.xcassets/**
           - Info.plist
-      - path: PrismCam/Resources/Assets.xcassets
-        buildPhase: resources
       - path: PrismCam/Resources/web_control
         type: folder
         buildPhase: resources
