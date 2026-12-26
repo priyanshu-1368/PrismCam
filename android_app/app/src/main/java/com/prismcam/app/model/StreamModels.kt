@@ -136,9 +136,9 @@ enum class StreamResolution(
     fun toLandscapeSize(): Size = Size(width, height)
 
     companion object {
-        fun alignTo16(value: Int, minVal: Int = 320, maxVal: Int = 3840): Int {
+        fun alignToEven(value: Int, minVal: Int = 320, maxVal: Int = 3840): Int {
             val clamped = value.coerceIn(minVal, maxVal)
-            return ((clamped + 8) / 16) * 16
+            return (clamped and 1.inv()).coerceAtLeast(minVal)
         }
 
         fun fromDimensions(w: Int, h: Int): StreamResolution? {
@@ -242,6 +242,7 @@ data class StreamConfig(
     val port: Int = 4747,
     val mdnsEnabled: Boolean = true,
     val webControlEnabled: Boolean = false,
+    val webLocalhostOnly: Boolean = false,
     val webControlPort: Int = 8080,
     val landscapeLock: Boolean = false,
     val selectedCameraId: String = "back",
@@ -265,10 +266,10 @@ data class StreamConfig(
     val connectionMode: ConnectionMode = ConnectionMode.WIFI_LAN
 ) {
     val activeWidth: Int
-        get() = if (useCustomResolution) StreamResolution.alignTo16(maxOf(customWidth, customHeight), 320, 3840) else resolution.width
+        get() = if (useCustomResolution) StreamResolution.alignToEven(maxOf(customWidth, customHeight), 320, 3840) else resolution.width
 
     val activeHeight: Int
-        get() = if (useCustomResolution) StreamResolution.alignTo16(minOf(customWidth, customHeight), 240, 2160) else resolution.height
+        get() = if (useCustomResolution) StreamResolution.alignToEven(minOf(customWidth, customHeight), 240, 2160) else resolution.height
 
     val resolutionLabel: String
         get() = if (useCustomResolution) "${activeWidth}x${activeHeight}" else resolution.label
@@ -301,7 +302,10 @@ data class StreamTelemetry(
     val isCameraActive: Boolean = false,
     val isScreenSharing: Boolean = false,
     val isServerRunning: Boolean = false,
+    val isServerPaused: Boolean = false,
     val isWebServerRunning: Boolean = false,
+    val webPin: String = "",
+    val webActiveSessions: Int = 0,
     val isHdrActive: Boolean = false,
     val activeCodec: VideoCodec = VideoCodec.H264,
     val activeSource: StreamSource = StreamSource.CAMERA,
@@ -342,8 +346,8 @@ data class StreamTelemetry(
         return "http://$host:$port/v5/video/${codec.droidCamPath}"
     }
 
-    fun webControlUrl(webPort: Int, mode: ConnectionMode): String {
-        val host = if (mode == ConnectionMode.USB_ADB) "127.0.0.1" else localIp
+    fun webControlUrl(webPort: Int, mode: ConnectionMode, localhostOnly: Boolean = false): String {
+        val host = if (localhostOnly || mode == ConnectionMode.USB_ADB) "127.0.0.1" else localIp
         return "http://$host:$webPort"
     }
 }

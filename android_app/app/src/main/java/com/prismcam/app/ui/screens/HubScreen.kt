@@ -44,11 +44,14 @@ import androidx.compose.material.icons.rounded.Devices
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Warning
 import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.Icon
@@ -91,6 +94,8 @@ fun HubScreen(
     onOpenSettings: () -> Unit,
     onToggleMicMute: () -> Unit,
     onOpenViewfinder: () -> Unit,
+    onEndLive: () -> Unit,
+    onResumeServer: () -> Unit,
     onStopScreenShare: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -99,8 +104,8 @@ fun HubScreen(
     val droidCamUrl = remember(telemetry.localIp, config.port, config.connectionMode, config.codec) {
         telemetry.droidCamUrl(config.port, config.connectionMode, config.codec)
     }
-    val webUrl = remember(telemetry.localIp, config.webControlPort, config.connectionMode) {
-        telemetry.webControlUrl(config.webControlPort, config.connectionMode)
+    val webUrl = remember(telemetry.localIp, config.webControlPort, config.connectionMode, config.webLocalhostOnly) {
+        telemetry.webControlUrl(config.webControlPort, config.connectionMode, config.webLocalhostOnly)
     }
     val qrBitmap = remember(droidCamUrl) {
         QrCodeGenerator.generate(droidCamUrl, sizePx = 420)
@@ -109,6 +114,7 @@ fun HubScreen(
     var copied by remember { mutableStateOf(false) }
     var copiedWeb by remember { mutableStateOf(false) }
     var copiedAdb by remember { mutableStateOf(false) }
+    var revealWebPin by remember { mutableStateOf(false) }
 
     LaunchedEffect(copied) { if (copied) { delay(1800L); copied = false } }
     LaunchedEffect(copiedWeb) { if (copiedWeb) { delay(1800L); copiedWeb = false } }
@@ -131,7 +137,7 @@ fun HubScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text("PrismCam Hub", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                Text("v4.1 • DroidCam + Camera2", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                Text("v4.2 • DroidCam + Camera2", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
             }
             Box(
                 modifier = Modifier
@@ -206,12 +212,14 @@ fun HubScreen(
             }
         }
 
-        // Standby Status Card (Sensor OFF when idle; live headless streaming when connected)
+        // Standby / Live / Paused Status Card (Sensor OFF when idle; End Live pauses server)
         StandbyStatusCard(
             config = config,
             telemetry = telemetry,
             onToggleMicMute = onToggleMicMute,
             onOpenViewfinder = onOpenViewfinder,
+            onEndLive = onEndLive,
+            onResumeServer = onResumeServer,
             onStopScreenShare = onStopScreenShare
         )
 
@@ -406,59 +414,89 @@ fun HubScreen(
             }
         }
 
-        // Offline Web Control Studio Card (shown whenever enabled)
+        // Offline Web Control Studio Card (strictly hidden when Web Control is OFF)
         if (config.webControlEnabled) {
             BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(palette.accent.copy(alpha = 0.14f))
-                            .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
-                        contentAlignment = Alignment.Center
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Icon(Icons.Rounded.Language, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+                        Box(
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(palette.accent.copy(alpha = 0.14f))
+                                .border(1.dp, palette.accent.copy(alpha = 0.35f), RoundedCornerShape(12.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(Icons.Rounded.Language, contentDescription = null, tint = palette.accent, modifier = Modifier.size(20.dp))
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (config.webLocalhostOnly) "Web Control (USB Localhost)" else "Web Control Studio",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = palette.textPrimary
+                            )
+                            Text(
+                                text = webUrl,
+                                style = MaterialTheme.typography.bodySmall.tabular(),
+                                color = palette.accent,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .height(34.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(if (copiedWeb) palette.accent else Color(0xFF232826))
+                                .border(1.dp, if (copiedWeb) palette.accent else palette.border, RoundedCornerShape(10.dp))
+                                .clickable {
+                                    copyToClipboard(context, "Web Control URL", webUrl)
+                                    copiedWeb = true
+                                    Toast.makeText(context, "Web Control URL copied", Toast.LENGTH_SHORT).show()
+                                }
+                                .padding(horizontal = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (copiedWeb) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                contentDescription = "Copy Web Control URL",
+                                tint = if (copiedWeb) palette.accentText else palette.textPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = if (copiedWeb) "Copied" else "Copy",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (copiedWeb) palette.accentText else palette.textPrimary
+                            )
+                        }
                     }
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text("Web Control Studio", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
-                        Text(
-                            text = webUrl,
-                            style = MaterialTheme.typography.bodySmall.tabular(),
-                            color = palette.accent,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
+
                     Row(
                         modifier = Modifier
-                            .height(34.dp)
+                            .fillMaxWidth()
                             .clip(RoundedCornerShape(10.dp))
-                            .background(if (copiedWeb) palette.accent else Color(0xFF232826))
-                            .border(1.dp, if (copiedWeb) palette.accent else palette.border, RoundedCornerShape(10.dp))
-                            .clickable {
-                                copyToClipboard(context, "Web Control URL", webUrl)
-                                copiedWeb = true
-                                Toast.makeText(context, "Web Control URL copied", Toast.LENGTH_SHORT).show()
-                            }
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            .background(palette.bg)
+                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                            .clickable { revealWebPin = !revealWebPin }
+                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(
-                            imageVector = if (copiedWeb) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy Web Control URL",
-                            tint = if (copiedWeb) palette.accentText else palette.textPrimary,
-                            modifier = Modifier.size(14.dp)
-                        )
                         Text(
-                            text = if (copiedWeb) "Copied" else "Copy",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (copiedWeb) palette.accentText else palette.textPrimary
+                            text = if (revealWebPin) "PIN: ${telemetry.webPin}" else "PIN: •••••• (tap to reveal)",
+                            style = MaterialTheme.typography.labelMedium.tabular(),
+                            color = if (revealWebPin) palette.accent else palette.textSecondary
+                        )
+                        Icon(
+                            imageVector = if (revealWebPin) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                            contentDescription = "Reveal PIN",
+                            tint = palette.textSecondary,
+                            modifier = Modifier.size(16.dp)
                         )
                     }
                 }
@@ -542,6 +580,8 @@ private fun StandbyStatusCard(
     telemetry: StreamTelemetry,
     onToggleMicMute: () -> Unit,
     onOpenViewfinder: () -> Unit,
+    onEndLive: () -> Unit,
+    onResumeServer: () -> Unit,
     onStopScreenShare: () -> Unit
 ) {
     val palette = LocalPrismColors.current
@@ -553,7 +593,14 @@ private fun StandbyStatusCard(
         label = "standbyDotAlpha"
     )
     val isScreen = config.source == StreamSource.SCREEN
-    val isLive = telemetry.isStreaming
+    val isPaused = telemetry.isServerPaused
+    val isLive = telemetry.isStreaming || telemetry.connectedClients > 0
+    val statusColor = when {
+        isLive -> palette.liveRed
+        isPaused -> Color(0xFFF59E0B)
+        telemetry.isServerRunning -> palette.accent
+        else -> Color(0xFF64748B)
+    }
 
     BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
         Row(
@@ -569,20 +616,15 @@ private fun StandbyStatusCard(
                 Box(
                     modifier = Modifier
                         .size(9.dp)
-                        .alpha(if (isLive) 1f else dotAlpha)
+                        .alpha(if (isLive || isPaused) 1f else dotAlpha)
                         .clip(CircleShape)
-                        .background(
-                            when {
-                                isLive -> palette.liveRed
-                                telemetry.isServerRunning -> palette.accent
-                                else -> Color(0xFF64748B)
-                            }
-                        )
+                        .background(statusColor)
                 )
                 Text(
                     text = when {
                         isLive && isScreen -> "Screen Share Live"
                         isLive -> "Streaming Headless • Live"
+                        isPaused -> "Server Paused"
                         telemetry.isScreenSharing -> "Screen Share Active"
                         isScreen -> "Screen Share Standby"
                         telemetry.isServerRunning -> "Ready • Waiting for PC"
@@ -598,8 +640,8 @@ private fun StandbyStatusCard(
             Row(
                 modifier = Modifier
                     .clip(RoundedCornerShape(10.dp))
-                    .background((if (isLive) palette.liveRed else palette.accent).copy(alpha = 0.14f))
-                    .border(1.dp, (if (isLive) palette.liveRed else palette.accent).copy(alpha = 0.35f), RoundedCornerShape(10.dp))
+                    .background(statusColor.copy(alpha = 0.14f))
+                    .border(1.dp, statusColor.copy(alpha = 0.35f), RoundedCornerShape(10.dp))
                     .padding(horizontal = 8.dp, vertical = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -607,17 +649,18 @@ private fun StandbyStatusCard(
                 Icon(
                     Icons.Rounded.BatterySaver,
                     contentDescription = null,
-                    tint = if (isLive) palette.liveRed else palette.accent,
+                    tint = statusColor,
                     modifier = Modifier.size(13.dp)
                 )
                 Text(
                     text = when {
                         isLive -> "LIVE"
+                        isPaused -> "PAUSED"
                         telemetry.isScreenSharing -> "SHARING"
                         else -> "SENSOR OFF"
                     },
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (isLive) palette.liveRed else palette.accent
+                    color = statusColor
                 )
             }
         }
@@ -625,41 +668,59 @@ private fun StandbyStatusCard(
         Spacer(modifier = Modifier.height(10.dp))
         val resText = if (isScreen) "${telemetry.screenWidth}x${telemetry.screenHeight}" else config.resolutionLabel
         Text(
-            text = "$resText • ${config.targetFps} FPS • ${config.codec.shortLabel}${if (config.hdrEnabled && config.codec.name == "HEVC") " HDR" else ""}  |  ${telemetry.batteryPercent}% • ${String.format("%.1f", telemetry.temperatureC)}°C",
+            text = if (isPaused) {
+                "Tap \"Go Ready\" to allow PC connections again"
+            } else {
+                "$resText • ${config.targetFps} FPS • ${config.codec.shortLabel}${if (config.hdrEnabled && config.codec.name == "HEVC") " HDR" else ""}  |  ${telemetry.batteryPercent}% • ${String.format("%.1f", telemetry.temperatureC)}°C"
+            },
             style = MaterialTheme.typography.bodySmall.tabular(),
             color = palette.textSecondary,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis
         )
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Row(
-                modifier = Modifier
-                    .height(42.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(Color(0xFF232826))
-                    .border(1.dp, if (config.micMuted) palette.border else palette.accent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
-                    .clickable(onClick = onToggleMicMute)
-                    .padding(horizontal = 14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Icon(
-                    imageVector = if (config.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
-                    contentDescription = "Toggle microphone",
-                    tint = if (config.micMuted) palette.textSecondary else palette.accent,
-                    modifier = Modifier.size(18.dp)
-                )
-                Text(
-                    text = if (config.micMuted) "Mic Off" else "Mic On",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = if (config.micMuted) palette.textSecondary else palette.textPrimary
-                )
-            }
-
-            if (telemetry.isScreenSharing) {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (isPaused) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.accent)
+                        .clickable(onClick = onResumeServer),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(Icons.Rounded.PlayArrow, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(20.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "Go Ready / Start Listening",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = palette.accentText,
+                        maxLines = 1
+                    )
+                }
+            } else if (telemetry.isScreenSharing && !isLive) {
+                Row(
+                    modifier = Modifier
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF232826))
+                        .border(1.dp, if (config.micMuted) palette.border else palette.accent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                        .clickable(onClick = onToggleMicMute)
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Icon(
+                        imageVector = if (config.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        contentDescription = "Toggle microphone",
+                        tint = if (config.micMuted) palette.textSecondary else palette.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -671,10 +732,72 @@ private fun StandbyStatusCard(
                     horizontalArrangement = Arrangement.Center
                 ) {
                     Icon(Icons.Rounded.StopCircle, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Stop Sharing", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = Color.White)
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("End Live", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = Color.White)
+                }
+            } else if (isLive) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.accent)
+                        .clickable(onClick = onOpenViewfinder),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = if (isScreen) Icons.Rounded.ScreenShare else Icons.Rounded.Videocam,
+                        contentDescription = null,
+                        tint = palette.accentText,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = if (isScreen) "Screen Active" else "Open Viewfinder",
+                        style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
+                        color = palette.accentText,
+                        maxLines = 1
+                    )
+                }
+                Row(
+                    modifier = Modifier
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.liveRed)
+                        .clickable(onClick = onEndLive)
+                        .padding(horizontal = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(Icons.Rounded.StopCircle, contentDescription = "End Live", tint = Color.White, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("End Live", style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold), color = Color.White)
                 }
             } else {
+                Row(
+                    modifier = Modifier
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color(0xFF232826))
+                        .border(1.dp, if (config.micMuted) palette.border else palette.accent.copy(alpha = 0.55f), RoundedCornerShape(14.dp))
+                        .clickable(onClick = onToggleMicMute)
+                        .padding(horizontal = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = if (config.micMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
+                        contentDescription = "Toggle microphone",
+                        tint = if (config.micMuted) palette.textSecondary else palette.accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = if (config.micMuted) "Mic Off" else "Mic On",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (config.micMuted) palette.textSecondary else palette.textPrimary
+                    )
+                }
                 Row(
                     modifier = Modifier
                         .weight(1f)
@@ -693,11 +816,7 @@ private fun StandbyStatusCard(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = when {
-                            isScreen -> "Start Screen Share"
-                            isLive -> "Open Viewfinder"
-                            else -> "Open Viewfinder"
-                        },
+                        text = if (isScreen) "Start Screen Share" else "Open Viewfinder",
                         style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.Bold),
                         color = palette.accentText
                     )

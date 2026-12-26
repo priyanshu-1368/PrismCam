@@ -64,6 +64,7 @@ fun AmbientGlassBackdrop(
     Box(
         modifier = modifier
             .fillMaxSize()
+            .background(palette.bg)
             .background(
                 Brush.verticalGradient(
                     colors = listOf(
@@ -119,7 +120,7 @@ fun AmbientGlassBackdrop(
 fun BentoCard(
     modifier: Modifier = Modifier,
     cornerRadius: Dp = 24.dp,
-    containerColor: Color = LocalPrismColors.current.surface.copy(alpha = 0.68f),
+    containerColor: Color = LocalPrismColors.current.surface,
     borderColor: Color = LocalPrismColors.current.border,
     contentPadding: PaddingValues = PaddingValues(16.dp),
     content: @Composable ColumnScope.() -> Unit

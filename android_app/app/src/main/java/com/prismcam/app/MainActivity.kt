@@ -21,9 +21,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -60,6 +57,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
+import com.prismcam.app.model.PrismThemeId
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamSource
 import com.prismcam.app.model.StreamTelemetry
@@ -72,6 +70,7 @@ import com.prismcam.app.ui.screens.SettingsScreen
 import com.prismcam.app.ui.screens.ViewfinderScreen
 import com.prismcam.app.ui.theme.LocalPrismColors
 import com.prismcam.app.ui.theme.PrismCamTheme
+import com.prismcam.app.util.ThemePreferences
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
@@ -93,6 +92,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // Read saved theme synchronously BEFORE setContent {} so Prism Lime never flashes on startup.
+        val initialSavedTheme = ThemePreferences.loadTheme(this)
+
         enableEdgeToEdge()
         WindowCompat.getInsetsController(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
@@ -104,9 +106,16 @@ class MainActivity : ComponentActivity() {
         bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
 
         setContent {
-            val fallbackConfig = remember { MutableStateFlow(StreamConfig()) }
+            var activeTheme by remember { mutableStateOf(initialSavedTheme) }
+            val fallbackConfig = remember { MutableStateFlow(StreamConfig(theme = initialSavedTheme)) }
             val configFlow = remember(boundService) { boundService?.config ?: fallbackConfig }
             val config by configFlow.collectAsState()
+
+            LaunchedEffect(boundService, config.theme) {
+                if (boundService != null && config.theme != activeTheme) {
+                    activeTheme = config.theme
+                }
+            }
 
             LaunchedEffect(config.landscapeLock) {
                 requestedOrientation = if (config.landscapeLock) {
@@ -116,9 +125,15 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            PrismCamTheme(themeId = config.theme) {
+            PrismCamTheme(themeId = activeTheme) {
                 PrismCamRoot(
                     service = boundService,
+                    initialTheme = initialSavedTheme,
+                    onThemeSelected = { nextTheme ->
+                        ThemePreferences.saveTheme(this@MainActivity, nextTheme)
+                        activeTheme = nextTheme
+                        boundService?.updateConfig { it.copy(theme = nextTheme) }
+                    },
                     onKeepScreenAwake = { awake ->
                         if (awake) {
                             window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -143,6 +158,8 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun PrismCamRoot(
     service: PrismCamService?,
+    initialTheme: PrismThemeId,
+    onThemeSelected: (PrismThemeId) -> Unit,
     onKeepScreenAwake: (Boolean) -> Unit
 ) {
     val palette = LocalPrismColors.current
@@ -213,16 +230,12 @@ private fun PrismCamRoot(
         }
     }
 
-    val fallbackConfig = remember { MutableStateFlow(StreamConfig()) }
+    val fallbackConfig = remember { MutableStateFlow(StreamConfig(theme = initialTheme)) }
     val fallbackTelemetry = remember { MutableStateFlow(StreamTelemetry()) }
     val configFlow = remember(service) { service?.config ?: fallbackConfig }
     val telemetryFlow = remember(service) { service?.telemetry ?: fallbackTelemetry }
     val config by configFlow.collectAsState()
     val telemetry by telemetryFlow.collectAsState()
-
-    // NOTE (v4.1 root-cause fix): We intentionally DO NOT auto-navigate to ViewfinderScreen
-    // when DroidCam connects. Camera2 + MediaCodec run headless inside PrismCamService so
-    // connecting/opening preview never interrupts or loops the live TCP video stream.
 
     BackHandler {
         when {
@@ -274,124 +287,139 @@ private fun PrismCamRoot(
         onDispose { onKeepScreenAwake(false) }
     }
 
+    // Mutually exclusive top-level routes guarantee ZERO UI bleed-through or ghosting across all 10 themes.
     Box(modifier = Modifier.fillMaxSize().background(palette.bg)) {
-        if (!hasCameraPermission && config.source == StreamSource.CAMERA) {
-            PermissionRequiredCard { permissionLauncher.launch(requiredPermissions) }
-            return@Box
-        }
-
-        AmbientGlassBackdrop(modifier = Modifier.fillMaxSize()) {
-            // Default home: HubScreen (no bottom nav dock, no swipe pager)
-            HubScreen(
-                config = config,
-                telemetry = telemetry,
-                onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
-                onSourceChanged = { src -> requestSourceSwitch(src) },
-                onOpenSettings = {
-                    settingsCategory = null
-                    showSettings = true
-                },
-                onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
-                onOpenViewfinder = {
-                    if (config.source == StreamSource.SCREEN) {
-                        requestSourceSwitch(StreamSource.SCREEN)
-                    } else {
-                        if (!telemetry.isStreaming) {
-                            service?.startTestCamera()
-                        }
-                        showViewfinder = true
-                    }
-                },
-                onStopScreenShare = { service?.switchToCameraSource() }
-            )
-        }
-
-        // Hierarchical drill-down Settings overlay
-        AnimatedVisibility(
-            visible = showSettings && !showViewfinder,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            AmbientGlassBackdrop(modifier = Modifier.fillMaxSize()) {
-                SettingsScreen(
+        when {
+            !hasCameraPermission && config.source == StreamSource.CAMERA -> {
+                PermissionRequiredCard { permissionLauncher.launch(requiredPermissions) }
+            }
+            showViewfinder -> {
+                ViewfinderScreen(
                     config = config,
                     telemetry = telemetry,
-                    selectedCategory = settingsCategory,
-                    hasScreenProjectionConsent = service?.hasScreenProjectionConsent() == true,
-                    onSelectCategory = { settingsCategory = it },
-                    onBack = {
-                        if (settingsCategory != null) {
-                            settingsCategory = null
-                        } else {
-                            showSettings = false
+                    onAttachPreview = { tv ->
+                        activePreviewView = tv
+                        service?.attachPreviewView(tv)
+                    },
+                    onDetachPreview = { tv ->
+                        if (activePreviewView === tv) activePreviewView = null
+                        service?.detachPreviewView(tv)
+                    },
+                    onSurfaceAvailable = { tv, st, w, h ->
+                        activePreviewView = tv
+                        service?.onPreviewSurfaceAvailable(tv, st, w, h)
+                    },
+                    onSurfaceSizeChanged = { tv, w, h ->
+                        service?.onPreviewSurfaceSizeChanged(tv, w, h)
+                    },
+                    onSurfaceDestroyed = { st ->
+                        service?.onPreviewSurfaceDestroyed(st)
+                    },
+                    onLifecycleResume = { tv ->
+                        if (tv != null) activePreviewView = tv
+                        service?.onUiResume(tv ?: activePreviewView)
+                    },
+                    onLifecycleStop = { service?.onUiStop() },
+                    onBackToHub = {
+                        service?.updateConfig { it.copy(oledSaverEnabled = false) }
+                        if (!telemetry.isStreaming) service?.stopTestCamera()
+                        showViewfinder = false
+                    },
+                    onEndLive = {
+                        service?.updateConfig { it.copy(oledSaverEnabled = false) }
+                        service?.pauseServer()
+                        showViewfinder = false
+                        Toast.makeText(context, "Live ended • Server paused", Toast.LENGTH_SHORT).show()
+                    },
+                    onTapToFocus = { x, y, lock -> service?.tapToFocus(x, y, lock) },
+                    onZoomChange = { ratio -> service?.setZoomRatio(ratio) },
+                    onToggleTorch = { service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) } },
+                    onFlipCamera = {
+                        service?.updateConfig {
+                            val nextFront = !it.useFrontCamera
+                            val lensId = telemetry.availableLenses.firstOrNull { l -> l.facing == if (nextFront) "front" else "back" }?.id
+                                ?: if (nextFront) "front" else "back"
+                            it.copy(useFrontCamera = nextFront, selectedCameraId = lensId, torchEnabled = false, focusLocked = false)
                         }
                     },
-                    onSourceChanged = { src -> requestSourceSwitch(src) },
-                    onDroidCamPortChanged = { p -> service?.updatePort(p) ?: false },
-                    onMdnsChanged = { enabled -> service?.updateMdnsEnabled(enabled) },
-                    onWebControlChanged = { en, p -> service?.updateWebControl(en, p) ?: false },
-                    onUpdateConfig = { transform -> service?.updateConfig(transform) }
+                    onToggleGrid = { service?.updateConfig { it.copy(gridEnabled = !it.gridEnabled) } },
+                    onToggleMirror = { service?.updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) } },
+                    onToggleOledSaver = { service?.updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) } },
+                    onExposureChange = { ev -> service?.updateConfig { it.copy(exposureEv = ev) } },
+                    onFocusModeChange = { mode -> service?.updateConfig { it.copy(focusMode = mode) } },
+                    onManualFocusChange = { dist -> service?.updateConfig { it.copy(manualFocusNormalized = dist) } }
                 )
             }
-        }
-
-        // Explicit full-screen Viewfinder (never auto-opened on DroidCam connect)
-        AnimatedVisibility(
-            visible = showViewfinder,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier.fillMaxSize()
-        ) {
-            ViewfinderScreen(
-                config = config,
-                telemetry = telemetry,
-                onAttachPreview = { tv ->
-                    activePreviewView = tv
-                    service?.attachPreviewView(tv)
-                },
-                onDetachPreview = { tv ->
-                    if (activePreviewView === tv) activePreviewView = null
-                    service?.detachPreviewView(tv)
-                },
-                onSurfaceAvailable = { tv, st, w, h ->
-                    activePreviewView = tv
-                    service?.onPreviewSurfaceAvailable(tv, st, w, h)
-                },
-                onSurfaceSizeChanged = { tv, w, h ->
-                    service?.onPreviewSurfaceSizeChanged(tv, w, h)
-                },
-                onSurfaceDestroyed = { st ->
-                    service?.onPreviewSurfaceDestroyed(st)
-                },
-                onLifecycleResume = { tv ->
-                    if (tv != null) activePreviewView = tv
-                    service?.onUiResume(tv ?: activePreviewView)
-                },
-                onLifecycleStop = { service?.onUiStop() },
-                onBackToHub = {
-                    service?.updateConfig { it.copy(oledSaverEnabled = false) }
-                    if (!telemetry.isStreaming) service?.stopTestCamera()
-                    showViewfinder = false
-                },
-                onTapToFocus = { x, y, lock -> service?.tapToFocus(x, y, lock) },
-                onZoomChange = { ratio -> service?.setZoomRatio(ratio) },
-                onToggleTorch = { service?.updateConfig { it.copy(torchEnabled = !it.torchEnabled) } },
-                onFlipCamera = {
-                    service?.updateConfig {
-                        val nextFront = !it.useFrontCamera
-                        val lensId = telemetry.availableLenses.firstOrNull { l -> l.facing == if (nextFront) "front" else "back" }?.id
-                            ?: if (nextFront) "front" else "back"
-                        it.copy(useFrontCamera = nextFront, selectedCameraId = lensId, torchEnabled = false, focusLocked = false)
-                    }
-                },
-                onToggleGrid = { service?.updateConfig { it.copy(gridEnabled = !it.gridEnabled) } },
-                onToggleMirror = { service?.updateConfig { it.copy(mirrorEnabled = !it.mirrorEnabled) } },
-                onToggleOledSaver = { service?.updateConfig { it.copy(oledSaverEnabled = !it.oledSaverEnabled) } },
-                onExposureChange = { ev -> service?.updateConfig { it.copy(exposureEv = ev) } },
-                onFocusModeChange = { mode -> service?.updateConfig { it.copy(focusMode = mode) } },
-                onManualFocusChange = { dist -> service?.updateConfig { it.copy(manualFocusNormalized = dist) } }
-            )
+            showSettings -> {
+                Box(modifier = Modifier.fillMaxSize().background(palette.bg)) {
+                    SettingsScreen(
+                        config = config,
+                        telemetry = telemetry,
+                        selectedCategory = settingsCategory,
+                        hasScreenProjectionConsent = service?.hasScreenProjectionConsent() == true,
+                        onSelectCategory = { settingsCategory = it },
+                        onBack = {
+                            if (settingsCategory != null) {
+                                settingsCategory = null
+                            } else {
+                                showSettings = false
+                            }
+                        },
+                        onSourceChanged = { src -> requestSourceSwitch(src) },
+                        onDroidCamPortChanged = { p -> service?.updatePort(p) ?: false },
+                        onMdnsChanged = { enabled -> service?.updateMdnsEnabled(enabled) },
+                        onWebControlChanged = { en, p, localOnly ->
+                            service?.updateWebControl(en, p, localOnly) ?: false
+                        },
+                        onRegenerateWebPin = { service?.regenerateWebPin().orEmpty() },
+                        onSetCustomWebPin = { pin -> service?.setCustomWebPin(pin) ?: false },
+                        onRevokeWebSessions = { service?.revokeWebSessions() },
+                        onThemeSelected = onThemeSelected,
+                        onResetSettings = {
+                            service?.resetSettingsKeepTheme()
+                            Toast.makeText(context, "Settings reset • Theme preserved", Toast.LENGTH_SHORT).show()
+                        },
+                        onUpdateConfig = { transform -> service?.updateConfig(transform) }
+                    )
+                }
+            }
+            else -> {
+                AmbientGlassBackdrop(modifier = Modifier.fillMaxSize()) {
+                    HubScreen(
+                        config = config,
+                        telemetry = telemetry,
+                        onConnectionModeChanged = { mode -> service?.updateConfig { it.copy(connectionMode = mode) } },
+                        onSourceChanged = { src -> requestSourceSwitch(src) },
+                        onOpenSettings = {
+                            settingsCategory = null
+                            showSettings = true
+                        },
+                        onToggleMicMute = { service?.updateConfig { it.copy(micMuted = !it.micMuted) } },
+                        onOpenViewfinder = {
+                            if (config.source == StreamSource.SCREEN) {
+                                requestSourceSwitch(StreamSource.SCREEN)
+                            } else {
+                                if (!telemetry.isStreaming) {
+                                    service?.startTestCamera()
+                                }
+                                showViewfinder = true
+                            }
+                        },
+                        onEndLive = {
+                            service?.pauseServer()
+                            Toast.makeText(context, "Live ended • Server paused", Toast.LENGTH_SHORT).show()
+                        },
+                        onResumeServer = {
+                            service?.resumeServer()
+                            Toast.makeText(context, "Server ready • Listening for PC", Toast.LENGTH_SHORT).show()
+                        },
+                        onStopScreenShare = {
+                            service?.pauseServer()
+                            service?.switchToCameraSource()
+                        }
+                    )
+                }
+            }
         }
     }
 }

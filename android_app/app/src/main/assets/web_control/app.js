@@ -6,8 +6,31 @@
   let pollTimer = null;
   let debounceTimers = {};
   let toastTimer = null;
+  let authenticated = false;
 
   const $ = (id) => document.getElementById(id);
+
+  function setAuthenticatedUI(ok) {
+    authenticated = !!ok;
+    $("auth-gate").hidden = authenticated;
+    $("studio-header").hidden = !authenticated;
+    $("studio-grid").hidden = !authenticated;
+    $("studio-statusbar").hidden = !authenticated;
+    if (!authenticated) {
+      $("pin-input").focus();
+    }
+  }
+
+  function showAuthError(msg) {
+    const el = $("auth-error");
+    if (!msg) {
+      el.hidden = true;
+      el.textContent = "";
+    } else {
+      el.textContent = msg;
+      el.hidden = false;
+    }
+  }
 
   function showToast(msg) {
     const el = $("toast");
@@ -57,12 +80,18 @@
   }
 
   async function sendControl(action, value = null, quiet = false) {
+    if (!authenticated) return;
     try {
       const res = await fetch("/api/control", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ action, value })
       });
+      if (res.status === 401) {
+        setAuthenticatedUI(false);
+        showAuthError("Session expired or revoked. Enter PIN again.");
+        return;
+      }
       const data = await res.json();
       if (!quiet && data.message) showToast(data.message);
       if (data.ok) setTimeout(fetchState, 120);
@@ -241,14 +270,36 @@
   }
 
   async function fetchState() {
-    if (document.hidden) return;
+    if (document.hidden || !authenticated) return;
     try {
       const res = await fetch("/api/state", { cache: "no-store" });
+      if (res.status === 401) {
+        setAuthenticatedUI(false);
+        showAuthError("Session locked or revoked. Enter PIN again.");
+        return;
+      }
       if (!res.ok) return;
       renderState(await res.json());
     } catch (_e) {
       $("status-text").textContent = "OFFLINE";
       $("status-dot").classList.remove("live");
+    }
+  }
+
+  async function checkAuthStatus() {
+    try {
+      const res = await fetch("/api/auth/status", { cache: "no-store" });
+      if (!res.ok) {
+        setAuthenticatedUI(false);
+        return false;
+      }
+      const data = await res.json();
+      if (data.theme && themeMap[data.theme]) applyTheme(data.theme);
+      setAuthenticatedUI(!!data.authenticated);
+      return !!data.authenticated;
+    } catch (_e) {
+      setAuthenticatedUI(false);
+      return false;
     }
   }
 
@@ -260,6 +311,40 @@
     $("btn-refresh").addEventListener("click", () => {
       fetchState();
       showToast("State refreshed");
+    });
+
+    $("btn-logout").addEventListener("click", async () => {
+      try { await fetch("/api/auth/logout", { method: "POST" }); } catch (_e) {}
+      setAuthenticatedUI(false);
+      showAuthError("");
+      $("pin-input").value = "";
+    });
+
+    $("auth-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const pin = $("pin-input").value.trim();
+      if (!pin) return;
+      $("btn-unlock").disabled = true;
+      showAuthError("");
+      try {
+        const res = await fetch("/api/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ pin })
+        });
+        const data = await res.json();
+        if (res.ok && data.ok) {
+          $("pin-input").value = "";
+          setAuthenticatedUI(true);
+          await fetchState();
+        } else {
+          showAuthError(data.error || "Invalid PIN");
+        }
+      } catch (_e) {
+        showAuthError("Cannot reach phone. Check connection.");
+      } finally {
+        $("btn-unlock").disabled = false;
+      }
     });
 
     document.querySelectorAll("[data-action]").forEach((btn) => {
@@ -333,7 +418,10 @@
   (async function init() {
     await loadThemes();
     wireEvents();
-    await fetchState();
-    pollTimer = setInterval(fetchState, 1000);
+    const ok = await checkAuthStatus();
+    if (ok) await fetchState();
+    pollTimer = setInterval(() => {
+      if (authenticated) fetchState();
+    }, 1000);
   })();
 })();

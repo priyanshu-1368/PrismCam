@@ -59,8 +59,8 @@ class VideoHardwareEncoder(
         bitrateBps: Int,
         requestHdr: Boolean
     ): Surface? {
-        val evenW = ((width + 1) and 1.inv()).coerceAtLeast(320)
-        val evenH = ((height + 1) and 1.inv()).coerceAtLeast(240)
+        val evenW = (width and 1.inv()).coerceIn(320, 3840)
+        val evenH = (height and 1.inv()).coerceIn(240, 2160)
         val safeFps = fps.coerceIn(15, 240)
         val safeBitrate = bitrateBps.coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
         val mime = if (videoCodec == VideoCodec.HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC

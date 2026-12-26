@@ -323,11 +323,11 @@ class DroidCamStreamServer(
                 method == "GET" && path == "/" -> {
                     val webPort = webPortRef.get()
                     val html = """
-                        <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>PrismCam v4.1</title>
+                        <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>PrismCam v4.2</title>
                         <style>body{background:#0B0D0C;color:#F8FAFC;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
                         .card{background:#151817;border:1px solid #262B29;border-radius:16px;padding:24px 28px;max-width:440px;text-align:center}
                         a{display:inline-block;margin-top:14px;padding:10px 18px;border-radius:10px;background:#A3E635;color:#0B0D0C;text-decoration:none;font-weight:700}</style></head>
-                        <body><div class="card"><h2>PrismCam v4.1 • DroidCam Port ($port)</h2>
+                        <body><div class="card"><h2>PrismCam v4.2 • DroidCam Port ($port)</h2>
                         <p style="color:#94A3B8">Connect DroidCam PC Client / OBS Plugin directly to port $port, or open the offline Web Control Studio:</p>
                         <a id="w" href="http://127.0.0.1:$webPort">Open Web Control Studio (:$webPort)</a>
                         <script>document.getElementById('w').href=location.protocol+'//'+location.hostname+':$webPort';</script></div></body></html>

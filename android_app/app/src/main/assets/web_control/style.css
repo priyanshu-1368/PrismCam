@@ -579,3 +579,94 @@ input[type="range"]::-moz-range-thumb {
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
   z-index: 999;
 }
+
+/* Offline PIN Authentication Gate */
+.auth-gate {
+  flex: 1;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--bg);
+}
+
+.auth-gate[hidden],
+.studio-header[hidden],
+.studio-grid[hidden],
+.studio-statusbar[hidden] {
+  display: none !important;
+}
+
+.auth-card {
+  width: 100%;
+  max-width: 390px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  padding: 26px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  box-shadow: 0 24px 56px rgba(0, 0, 0, 0.52);
+}
+
+.auth-brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.auth-icon {
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+}
+
+.auth-desc {
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.5;
+}
+
+.auth-desc strong {
+  color: var(--text);
+}
+
+#auth-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.pin-input {
+  width: 100%;
+  height: 46px;
+  background: var(--input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 18px;
+  font-weight: 700;
+  letter-spacing: 0.22em;
+  text-align: center;
+  padding: 0 14px;
+  outline: none;
+}
+
+.pin-input:focus {
+  border-color: var(--accent);
+}
+
+.auth-error {
+  font-size: 12px;
+  color: var(--danger);
+  font-weight: 600;
+  text-align: center;
+}
+
+.auth-hint {
+  font-size: 11px;
+  color: var(--muted);
+  text-align: center;
+}

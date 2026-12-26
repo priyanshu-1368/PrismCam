@@ -55,6 +55,7 @@ import androidx.compose.material.icons.rounded.FlashOn
 import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.GridOff
 import androidx.compose.material.icons.rounded.GridOn
+import androidx.compose.material.icons.rounded.StopCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -123,6 +124,7 @@ fun ViewfinderScreen(
     onLifecycleResume: (TextureView?) -> Unit,
     onLifecycleStop: () -> Unit,
     onBackToHub: () -> Unit,
+    onEndLive: () -> Unit,
     onTapToFocus: (Float, Float, Boolean) -> Unit,
     onZoomChange: (Float) -> Unit,
     onToggleTorch: () -> Unit,
@@ -336,6 +338,7 @@ fun ViewfinderScreen(
                 evExpanded = evExpanded,
                 focusExpanded = focusExpanded,
                 onBackToHub = onBackToHub,
+                onEndLive = onEndLive,
                 onZoomPreset = { ratio ->
                     applyZoom(ratio, showRuler = true)
                     registerInteraction()
@@ -569,6 +572,7 @@ private fun ViewfinderHudOverlay(
     evExpanded: Boolean,
     focusExpanded: Boolean,
     onBackToHub: () -> Unit,
+    onEndLive: () -> Unit,
     onZoomPreset: (Float) -> Unit,
     onToggleTorch: () -> Unit,
     onFlipCamera: () -> Unit,
@@ -833,6 +837,16 @@ private fun ViewfinderHudOverlay(
                         focusExpanded || config.focusMode == FocusMode.MANUAL,
                         onClick = onToggleFocus
                     )
+                    if (telemetry.isStreaming || telemetry.connectedClients > 0) {
+                        UniformHudButton(
+                            icon = Icons.Rounded.StopCircle,
+                            label = "End Live",
+                            active = true,
+                            activeBgColor = palette.liveRed,
+                            activeContentColor = Color.White,
+                            onClick = onEndLive
+                        )
+                    }
                 }
             }
         }
@@ -845,9 +859,13 @@ private fun UniformHudButton(
     label: String,
     active: Boolean,
     enabled: Boolean = true,
+    activeBgColor: Color? = null,
+    activeContentColor: Color? = null,
     onClick: () -> Unit
 ) {
     val palette = LocalPrismColors.current
+    val resolvedBg = activeBgColor ?: palette.accent
+    val resolvedFg = activeContentColor ?: palette.accentText
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
@@ -863,11 +881,11 @@ private fun UniformHudButton(
                 .background(
                     when {
                         !enabled -> Color(0x22000000)
-                        active -> palette.accent
+                        active -> resolvedBg
                         else -> Color(0x44262B29)
                     }
                 )
-                .border(1.dp, if (active && enabled) palette.accent else GlassBorder, CircleShape),
+                .border(1.dp, if (active && enabled) resolvedBg else GlassBorder, CircleShape),
             contentAlignment = Alignment.Center
         ) {
             Icon(
@@ -875,7 +893,7 @@ private fun UniformHudButton(
                 contentDescription = label,
                 tint = when {
                     !enabled -> Color(0x5594A3B8)
-                    active -> palette.accentText
+                    active -> resolvedFg
                     else -> palette.textPrimary
                 },
                 modifier = Modifier.size(20.dp)
@@ -885,7 +903,7 @@ private fun UniformHudButton(
         Text(
             text = label,
             style = MaterialTheme.typography.labelSmall.copy(fontSize = 9.sp, fontWeight = FontWeight.Medium),
-            color = if (active && enabled) palette.accent else palette.textSecondary,
+            color = if (active && enabled) resolvedBg else palette.textSecondary,
             maxLines = 1
         )
     }

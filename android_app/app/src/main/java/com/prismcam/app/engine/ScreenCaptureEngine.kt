@@ -59,14 +59,14 @@ class ScreenCaptureEngine(
         val wm = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val bounds = wm.maximumWindowMetrics.bounds
-            StreamResolution.alignTo16(bounds.width(), 320, 3840) to
-                StreamResolution.alignTo16(bounds.height(), 240, 2160)
+            StreamResolution.alignToEven(bounds.width(), 320, 3840) to
+                StreamResolution.alignToEven(bounds.height(), 240, 2160)
         } else {
             val pt = android.graphics.Point()
             @Suppress("DEPRECATION")
             wm.defaultDisplay.getRealSize(pt)
-            StreamResolution.alignTo16(pt.x, 320, 3840) to
-                StreamResolution.alignTo16(pt.y, 240, 2160)
+            StreamResolution.alignToEven(pt.x, 320, 3840) to
+                StreamResolution.alignToEven(pt.y, 240, 2160)
         }
     }
 

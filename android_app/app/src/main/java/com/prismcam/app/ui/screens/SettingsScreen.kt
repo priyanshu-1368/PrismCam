@@ -7,9 +7,12 @@ import android.content.Context
 import android.content.pm.PackageManager
 import android.widget.Toast
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
@@ -48,14 +51,20 @@ import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
+import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.VisibilityOff
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -113,15 +122,22 @@ fun SettingsScreen(
     onSourceChanged: (StreamSource) -> Unit,
     onDroidCamPortChanged: (Int) -> Boolean,
     onMdnsChanged: (Boolean) -> Unit,
-    onWebControlChanged: (Boolean, Int) -> Boolean,
+    onWebControlChanged: (Boolean, Int, Boolean) -> Boolean,
+    onRegenerateWebPin: () -> String,
+    onSetCustomWebPin: (String) -> Boolean,
+    onRevokeWebSessions: () -> Unit,
+    onThemeSelected: (PrismThemeId) -> Unit,
+    onResetSettings: () -> Unit,
     onUpdateConfig: ((StreamConfig) -> StreamConfig) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val palette = LocalPrismColors.current
 
+    // 100% opaque base background prevents any visual bleed-through across all 10 themes.
     Column(
         modifier = modifier
             .fillMaxSize()
+            .background(palette.bg)
             .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
             .padding(horizontal = 16.dp)
             .padding(top = 12.dp)
@@ -136,7 +152,7 @@ fun SettingsScreen(
                 modifier = Modifier
                     .size(42.dp)
                     .clip(CircleShape)
-                    .background(palette.surface.copy(alpha = 0.85f))
+                    .background(palette.surface)
                     .border(1.dp, palette.border, CircleShape)
                     .clickable(onClick = onBack),
                 contentAlignment = Alignment.Center
@@ -157,7 +173,7 @@ fun SettingsScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (selectedCategory == null) "PrismCam v4.1 • Tap a category to configure" else "Settings / ${selectedCategory.title}",
+                    text = if (selectedCategory == null) "PrismCam v4.2 • Tap a category to configure" else "Settings / ${selectedCategory.title}",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textSecondary,
                     maxLines = 1,
@@ -178,13 +194,14 @@ fun SettingsScreen(
                 }
             },
             label = "settingsDrillDown",
-            modifier = Modifier.weight(1f)
+            modifier = Modifier.weight(1f).background(palette.bg)
         ) { category ->
             when (category) {
                 null -> SettingsCategoryMenu(
                     config = config,
                     telemetry = telemetry,
-                    onSelectCategory = onSelectCategory
+                    onSelectCategory = onSelectCategory,
+                    onResetSettings = onResetSettings
                 )
                 SettingsCategory.SOURCE_CAMERA -> SourceCameraSubScreen(
                     config = config,
@@ -203,7 +220,10 @@ fun SettingsScreen(
                     telemetry = telemetry,
                     onDroidCamPortChanged = onDroidCamPortChanged,
                     onMdnsChanged = onMdnsChanged,
-                    onWebControlChanged = onWebControlChanged
+                    onWebControlChanged = onWebControlChanged,
+                    onRegenerateWebPin = onRegenerateWebPin,
+                    onSetCustomWebPin = onSetCustomWebPin,
+                    onRevokeWebSessions = onRevokeWebSessions
                 )
                 SettingsCategory.AUDIO -> AudioSubScreen(
                     config = config,
@@ -211,6 +231,7 @@ fun SettingsScreen(
                 )
                 SettingsCategory.APPEARANCE -> AppearanceControlsSubScreen(
                     config = config,
+                    onThemeSelected = onThemeSelected,
                     onUpdateConfig = onUpdateConfig
                 )
                 SettingsCategory.DIAGNOSTICS -> DiagnosticsSubScreen()
@@ -223,10 +244,13 @@ fun SettingsScreen(
 private fun SettingsCategoryMenu(
     config: StreamConfig,
     telemetry: StreamTelemetry,
-    onSelectCategory: (SettingsCategory) -> Unit
+    onSelectCategory: (SettingsCategory) -> Unit,
+    onResetSettings: () -> Unit
 ) {
     val palette = LocalPrismColors.current
     val diagLogs by WireDiagnostics.logs.collectAsState()
+    var showResetDialog by remember { mutableStateOf(false) }
+
     val lensName = remember(config.selectedCameraId, config.useFrontCamera, telemetry.availableLenses) {
         telemetry.availableLenses.firstOrNull { it.id == config.selectedCameraId }?.displayName
             ?: if (config.useFrontCamera) "Front" else "Back Main"
@@ -238,9 +262,38 @@ private fun SettingsCategoryMenu(
         VideoCodec.HEVC -> "HEVC • ${config.resolutionLabel} • ${config.targetFps} FPS • ${if (config.bitrateAuto) "Auto" else "${config.bitrateMbps} Mbps"}${if (config.hdrEnabled && telemetry.hdrSupported) " • HDR" else ""}"
     }
     val netSummary = if (config.webControlEnabled) {
-        "Port ${config.port} • Web UI :${config.webControlPort} (ON)"
+        val bindTag = if (config.webLocalhostOnly) "Localhost" else ":${config.webControlPort}"
+        "Port ${config.port} • Web UI $bindTag (ON)"
     } else {
         "Port ${config.port} • Web Control OFF"
+    }
+
+    if (showResetDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetDialog = false },
+            containerColor = palette.surface,
+            titleContentColor = palette.textPrimary,
+            textContentColor = palette.textSecondary,
+            title = { Text("Reset Settings?") },
+            text = {
+                Text(
+                    "Restores camera, video (H.264 1080p60 28 Mbps), network (DroidCam :4747, Web Control OFF, new PIN), and audio (Mic OFF) back to defaults.\n\nYour current theme (${config.theme.displayName}) will be preserved."
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showResetDialog = false
+                    onResetSettings()
+                }) {
+                    Text("Reset", color = palette.liveRed, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showResetDialog = false }) {
+                    Text("Cancel", color = palette.accent)
+                }
+            }
+        )
     }
 
     Column(
@@ -296,8 +349,47 @@ private fun SettingsCategoryMenu(
         )
 
         Spacer(modifier = Modifier.height(6.dp))
+
+        // Reset Settings card (preserves selected theme!)
+        BentoCard(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { showResetDialog = true },
+            cornerRadius = 20.dp,
+            containerColor = palette.surface,
+            borderColor = palette.liveRed.copy(alpha = 0.55f),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(palette.liveRed.copy(alpha = 0.14f))
+                        .border(1.dp, palette.liveRed.copy(alpha = 0.4f), RoundedCornerShape(14.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = palette.liveRed, modifier = Modifier.size(22.dp))
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Reset Settings", style = MaterialTheme.typography.titleMedium, color = palette.liveRed)
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                        text = "Restore all camera, video, network & audio defaults (keeps your theme)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "PrismCam v4.1 • Native Camera2 + HandyCam DroidCam Protocol (GPL-3.0)",
+            text = "PrismCam v4.2 • Native Camera2 + HandyCam DroidCam Protocol (GPL-3.0)",
             style = MaterialTheme.typography.bodySmall,
             color = palette.textSecondary,
             modifier = Modifier.padding(horizontal = 4.dp)
@@ -318,6 +410,7 @@ private fun SettingsCategoryRow(
             .fillMaxWidth()
             .clickable(onClick = onClick),
         cornerRadius = 20.dp,
+        containerColor = palette.surface,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp)
     ) {
         Row(
@@ -378,7 +471,7 @@ private fun SourceCameraSubScreen(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Text("Stream Source", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
             Spacer(modifier = Modifier.height(10.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -394,7 +487,7 @@ private fun SourceCameraSubScreen(
         }
 
         if (isScreen) {
-            BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+            BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
@@ -410,10 +503,7 @@ private fun SourceCameraSubScreen(
                     color = palette.textSecondary
                 )
                 Spacer(modifier = Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -423,10 +513,7 @@ private fun SourceCameraSubScreen(
                             .clickable { onSourceChanged(StreamSource.SCREEN) },
                         contentAlignment = Alignment.Center
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                             Icon(Icons.Rounded.ScreenShare, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(16.dp))
                             Text(
                                 text = if (hasScreenProjectionConsent) "Restart Capture" else "Grant Permission",
@@ -445,16 +532,12 @@ private fun SourceCameraSubScreen(
                             .clickable { onSourceChanged(StreamSource.CAMERA) },
                         contentAlignment = Alignment.Center
                     ) {
-                        Text(
-                            text = "Switch to Camera",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = palette.textPrimary
-                        )
+                        Text("Switch to Camera", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
                     }
                 }
             }
         } else {
-            BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+            BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
                 Text("Camera Lens & Orientation", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
                 if (telemetry.availableLenses.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
@@ -521,7 +604,7 @@ private fun SourceCameraSubScreen(
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(12.dp))
-                        .background(palette.bg.copy(alpha = 0.72f))
+                        .background(palette.bg)
                         .border(1.dp, palette.border, RoundedCornerShape(12.dp))
                         .padding(horizontal = 12.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -536,7 +619,7 @@ private fun SourceCameraSubScreen(
                 }
             }
 
-            BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+            BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
                 Text("Pro Focus & Exposure", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
                 Spacer(modifier = Modifier.height(10.dp))
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -595,6 +678,7 @@ private fun VideoFormatSubScreen(
     val palette = LocalPrismColors.current
     val context = LocalContext.current
     val isScreen = config.source == StreamSource.SCREEN
+    var customExpanded by remember(config.useCustomResolution) { mutableStateOf(config.useCustomResolution) }
     var customWDraft by remember(config.activeWidth) { mutableStateOf(config.activeWidth.toString()) }
     var customHDraft by remember(config.activeHeight) { mutableStateOf(config.activeHeight.toString()) }
 
@@ -603,7 +687,7 @@ private fun VideoFormatSubScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // 1. Dynamic Format & Encoding Controls (MJPEG / AVC / HEVC+HDR)
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -702,8 +786,8 @@ private fun VideoFormatSubScreen(
             }
         }
 
-        // 2. Resolution & Custom Width × Height + Target FPS (hardware-bounded)
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        // 2. Exact Resolution Presets + Collapsible Custom Size + Hardware-Bounded Target FPS
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -718,17 +802,32 @@ private fun VideoFormatSubScreen(
                 )
             }
             Spacer(modifier = Modifier.height(12.dp))
-            Text("Resolution Preset", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Resolution", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                Text(
+                    text = "${config.activeWidth}×${config.activeHeight}",
+                    style = MaterialTheme.typography.labelMedium.tabular(),
+                    color = palette.accent
+                )
+            }
             Spacer(modifier = Modifier.height(6.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 StreamResolution.entries.forEach { res ->
                     SelectablePillButton(
                         text = res.label,
-                        selected = !config.useCustomResolution && config.resolution == res,
+                        selected = !customExpanded && !config.useCustomResolution && config.resolution == res,
                         onClick = {
+                            customExpanded = false
                             customWDraft = res.width.toString()
                             customHDraft = res.height.toString()
-                            onUpdateConfig { it.copy(resolution = res, useCustomResolution = false, customWidth = res.width, customHeight = res.height) }
+                            onUpdateConfig {
+                                it.copy(
+                                    resolution = res,
+                                    useCustomResolution = false,
+                                    customWidth = res.width,
+                                    customHeight = res.height
+                                )
+                            }
                         },
                         modifier = Modifier.weight(1f),
                         height = 36.dp
@@ -736,36 +835,62 @@ private fun VideoFormatSubScreen(
                 }
             }
 
-            Spacer(modifier = Modifier.height(10.dp))
-            Row(
+            Spacer(modifier = Modifier.height(8.dp))
+            SelectablePillButton(
+                text = if (config.useCustomResolution) "Custom (${config.activeWidth}×${config.activeHeight})" else "Custom",
+                selected = customExpanded || config.useCustomResolution,
+                onClick = {
+                    if (!customExpanded) {
+                        customWDraft = config.activeWidth.toString()
+                        customHDraft = config.activeHeight.toString()
+                    }
+                    customExpanded = !customExpanded
+                },
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
+                height = 36.dp
+            )
+
+            AnimatedVisibility(
+                visible = customExpanded,
+                enter = expandVertically(tween(180)) + fadeIn(tween(150)),
+                exit = shrinkVertically(tween(160)) + fadeOut(tween(120))
             ) {
-                CompactNumField(customWDraft, "W", { customWDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
-                Text("×", style = MaterialTheme.typography.titleMedium, color = palette.textSecondary)
-                CompactNumField(customHDraft, "H", { customHDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
-                Box(
-                    modifier = Modifier
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(palette.accent)
-                        .clickable {
-                            val w = StreamResolution.alignTo16(customWDraft.toIntOrNull() ?: 1920, 320, 3840)
-                            val h = StreamResolution.alignTo16(customHDraft.toIntOrNull() ?: 1080, 240, 2160)
-                            customWDraft = w.toString()
-                            customHDraft = h.toString()
-                            val match = StreamResolution.fromDimensions(w, h)
-                            onUpdateConfig {
-                                if (match != null) it.copy(resolution = match, useCustomResolution = false, customWidth = w, customHeight = h)
-                                else it.copy(useCustomResolution = true, customWidth = w, customHeight = h)
-                            }
-                            Toast.makeText(context, "Set ${w}x${h} (aligned x16)", Toast.LENGTH_SHORT).show()
-                        }
-                        .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.Center
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("Apply", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = palette.accentText)
+                    CompactNumField(customWDraft, "W", { customWDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
+                    Text("×", style = MaterialTheme.typography.titleMedium, color = palette.textSecondary)
+                    CompactNumField(customHDraft, "H", { customHDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
+                    Box(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.accent)
+                            .clickable {
+                                val rawW = customWDraft.toIntOrNull() ?: 1920
+                                val rawH = customHDraft.toIntOrNull() ?: 1080
+                                val w = StreamResolution.alignToEven(maxOf(rawW, rawH), 320, 3840)
+                                val h = StreamResolution.alignToEven(minOf(rawW, rawH), 240, 2160)
+                                customWDraft = w.toString()
+                                customHDraft = h.toString()
+                                val match = StreamResolution.fromDimensions(w, h)
+                                onUpdateConfig {
+                                    if (match != null) {
+                                        it.copy(resolution = match, useCustomResolution = false, customWidth = w, customHeight = h)
+                                    } else {
+                                        it.copy(useCustomResolution = true, customWidth = w, customHeight = h)
+                                    }
+                                }
+                                if (match != null) customExpanded = false
+                                Toast.makeText(context, "Set ${w}×${h}", Toast.LENGTH_SHORT).show()
+                            }
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Apply", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = palette.accentText)
+                    }
                 }
             }
 
@@ -813,24 +938,35 @@ private fun NetworkWebSubScreen(
     telemetry: StreamTelemetry,
     onDroidCamPortChanged: (Int) -> Boolean,
     onMdnsChanged: (Boolean) -> Unit,
-    onWebControlChanged: (Boolean, Int) -> Boolean
+    onWebControlChanged: (Boolean, Int, Boolean) -> Boolean,
+    onRegenerateWebPin: () -> String,
+    onSetCustomWebPin: (String) -> Boolean,
+    onRevokeWebSessions: () -> Unit
 ) {
     val palette = LocalPrismColors.current
     val context = LocalContext.current
     var droidPortDraft by remember(config.port) { mutableStateOf(config.port.toString()) }
     var webPortDraft by remember(config.webControlPort) { mutableStateOf(config.webControlPort.toString()) }
-    val webUrl = remember(telemetry.localIp, config.webControlPort, config.connectionMode) {
-        telemetry.webControlUrl(config.webControlPort, config.connectionMode)
+    var revealPin by remember { mutableStateOf(false) }
+    var customPinDraft by remember { mutableStateOf("") }
+    val webUrl = remember(telemetry.localIp, config.webControlPort, config.connectionMode, config.webLocalhostOnly) {
+        telemetry.webControlUrl(config.webControlPort, config.connectionMode, config.webLocalhostOnly)
     }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("DroidCam Server", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
-                CodecBadge(label = if (telemetry.isServerRunning) "PORT ${config.port}" else "STOPPED")
+                CodecBadge(
+                    label = when {
+                        telemetry.isServerPaused -> "PAUSED"
+                        telemetry.isServerRunning -> "PORT ${config.port}"
+                        else -> "STOPPED"
+                    }
+                )
             }
             Spacer(modifier = Modifier.height(10.dp))
             Row(
@@ -842,9 +978,7 @@ private fun NetworkWebSubScreen(
                     Text("Current Wi-Fi IP (Auto)", style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
                     Text(telemetry.localIp, style = MaterialTheme.typography.titleMedium.tabular(), color = palette.accent)
                 }
-                CopyChip("Copy IP") {
-                    copyText(context, "PrismCam IP", telemetry.localIp)
-                }
+                CopyChip("Copy IP") { copyText(context, "PrismCam IP", telemetry.localIp) }
             }
             Spacer(modifier = Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -877,7 +1011,7 @@ private fun NetworkWebSubScreen(
             )
         }
 
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Web Control Server", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
                 CodecBadge(label = if (config.webControlEnabled && telemetry.isWebServerRunning) "PORT ${config.webControlPort}" else "OFF")
@@ -886,14 +1020,23 @@ private fun NetworkWebSubScreen(
             SettingsToggleRow(
                 title = "Enable Offline Studio Web UI",
                 subtitle = if (config.webControlEnabled) {
-                    "Separate port from DroidCam (${config.port}) — zero FPS impact"
+                    "Protected by PIN + session auth • 5-try 60s lockout"
                 } else {
                     "OFF by default — port ${config.webControlPort} is closed with zero overhead"
                 },
                 checked = config.webControlEnabled,
-                onCheckedChange = { on -> onWebControlChanged(on, config.webControlPort) }
+                onCheckedChange = { on -> onWebControlChanged(on, config.webControlPort, config.webLocalhostOnly) }
             )
-            Spacer(modifier = Modifier.height(10.dp))
+            Spacer(modifier = Modifier.height(12.dp))
+            SettingsToggleRow(
+                title = "USB / Localhost Only (127.0.0.1)",
+                subtitle = "Blocks Wi-Fi access completely; use adb forward tcp:${config.webControlPort} tcp:${config.webControlPort}",
+                checked = config.webLocalhostOnly,
+                onCheckedChange = { localOnly ->
+                    onWebControlChanged(config.webControlEnabled, config.webControlPort, localOnly)
+                }
+            )
+            Spacer(modifier = Modifier.height(12.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
                 CompactNumField(webPortDraft, "Web Port", { webPortDraft = it.filter(Char::isDigit).take(5) }, Modifier.weight(1f))
                 Box(
@@ -903,7 +1046,9 @@ private fun NetworkWebSubScreen(
                         .background(palette.accent)
                         .clickable {
                             val p = webPortDraft.toIntOrNull()
-                            if (p != null && p in 1024..65535 && p != config.port && onWebControlChanged(config.webControlEnabled, p)) {
+                            if (p != null && p in 1024..65535 && p != config.port &&
+                                onWebControlChanged(config.webControlEnabled, p, config.webLocalhostOnly)
+                            ) {
                                 Toast.makeText(context, "Web Control port set to $p", Toast.LENGTH_SHORT).show()
                             } else {
                                 Toast.makeText(context, "Use 1024–65535 (≠ ${config.port})", Toast.LENGTH_SHORT).show()
@@ -915,6 +1060,7 @@ private fun NetworkWebSubScreen(
                     Text("Save Port", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = palette.accentText)
                 }
             }
+
             if (config.webControlEnabled) {
                 Spacer(modifier = Modifier.height(12.dp))
                 Row(
@@ -935,8 +1081,119 @@ private fun NetworkWebSubScreen(
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f).padding(end = 8.dp)
                     )
-                    CopyChip("Copy URL") {
-                        copyText(context, "PrismCam Web URL", webUrl)
+                    CopyChip("Copy URL") { copyText(context, "PrismCam Web URL", webUrl) }
+                }
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Text("Access PIN & Sessions", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.bg)
+                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (revealPin) telemetry.webPin else "••••••",
+                        style = MaterialTheme.typography.titleMedium.tabular().copy(letterSpacing = 2.sp, fontWeight = FontWeight.Bold),
+                        color = palette.accent
+                    )
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(
+                            modifier = Modifier
+                                .size(32.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(Color(0xFF232826))
+                                .clickable { revealPin = !revealPin },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (revealPin) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = "Toggle PIN visibility",
+                                tint = palette.textPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                        CopyChip("Copy PIN") { copyText(context, "PrismCam Web PIN", telemetry.webPin) }
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    CompactTextField(
+                        value = customPinDraft,
+                        label = "PIN",
+                        placeholder = "4–16 chars",
+                        onValueChange = { customPinDraft = it.take(16) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    Box(
+                        modifier = Modifier
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF232826))
+                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                            .clickable {
+                                if (onSetCustomWebPin(customPinDraft)) {
+                                    customPinDraft = ""
+                                    revealPin = true
+                                    Toast.makeText(context, "Custom PIN set • Sessions revoked", Toast.LENGTH_SHORT).show()
+                                } else {
+                                    Toast.makeText(context, "PIN must be 4–16 characters", Toast.LENGTH_SHORT).show()
+                                }
+                            }
+                            .padding(horizontal = 14.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text("Set", style = MaterialTheme.typography.labelMedium, color = palette.textPrimary)
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(Color(0xFF232826))
+                            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+                            .clickable {
+                                onRegenerateWebPin()
+                                revealPin = true
+                                Toast.makeText(context, "New PIN generated • Sessions revoked", Toast.LENGTH_SHORT).show()
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(Icons.Rounded.Refresh, contentDescription = null, tint = palette.accent, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.size(5.dp))
+                        Text("Regenerate PIN", style = MaterialTheme.typography.labelSmall, color = palette.textPrimary, maxLines = 1)
+                    }
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(38.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(palette.liveRed.copy(alpha = 0.14f))
+                            .border(1.dp, palette.liveRed.copy(alpha = 0.45f), RoundedCornerShape(10.dp))
+                            .clickable {
+                                onRevokeWebSessions()
+                                Toast.makeText(context, "All browser sessions revoked", Toast.LENGTH_SHORT).show()
+                            },
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Text(
+                            text = "Revoke (${telemetry.webActiveSessions})",
+                            style = MaterialTheme.typography.labelSmall.tabular().copy(fontWeight = FontWeight.Bold),
+                            color = palette.liveRed,
+                            maxLines = 1
+                        )
                     }
                 }
             }
@@ -959,7 +1216,7 @@ private fun AudioSubScreen(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Microphone", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
                 CodecBadge(label = if (hasMicPerm) "PERM OK" else "DENIED")
@@ -984,6 +1241,7 @@ private fun AudioSubScreen(
 @Composable
 private fun AppearanceControlsSubScreen(
     config: StreamConfig,
+    onThemeSelected: (PrismThemeId) -> Unit,
     onUpdateConfig: ((StreamConfig) -> StreamConfig) -> Unit
 ) {
     val palette = LocalPrismColors.current
@@ -992,7 +1250,7 @@ private fun AppearanceControlsSubScreen(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1014,7 +1272,7 @@ private fun AppearanceControlsSubScreen(
                                     .clip(RoundedCornerShape(12.dp))
                                     .background(if (selected) Color(t.accentHex) else Color(t.surfaceHex))
                                     .border(1.dp, if (selected) Color(t.accentHex) else palette.border, RoundedCornerShape(12.dp))
-                                    .clickable { onUpdateConfig { it.copy(theme = t) } }
+                                    .clickable { onThemeSelected(t) }
                                     .padding(horizontal = 10.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1038,7 +1296,7 @@ private fun AppearanceControlsSubScreen(
             }
         }
 
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(18.dp)) {
             Text("Viewfinder & Safety", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
             Spacer(modifier = Modifier.height(10.dp))
             SettingsToggleRow(
@@ -1076,7 +1334,7 @@ private fun DiagnosticsSubScreen() {
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(16.dp)) {
             Text("Camera2 Hardware Report", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
             Spacer(modifier = Modifier.height(8.dp))
             Text(
@@ -1092,7 +1350,7 @@ private fun DiagnosticsSubScreen() {
             )
         }
 
-        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(16.dp)) {
+        BentoCard(modifier = Modifier.fillMaxWidth(), containerColor = palette.surface, contentPadding = PaddingValues(16.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -1105,9 +1363,7 @@ private fun DiagnosticsSubScreen() {
                             .height(32.dp)
                             .clip(RoundedCornerShape(8.dp))
                             .background(palette.accent)
-                            .clickable {
-                                copyText(context, "PrismCam Wire Diagnostics", WireDiagnostics.dumpText())
-                            }
+                            .clickable { copyText(context, "PrismCam Wire Diagnostics", WireDiagnostics.dumpText()) }
                             .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1206,6 +1462,42 @@ private fun CompactNumField(
             cursorBrush = SolidColor(palette.accent),
             modifier = Modifier.fillMaxWidth()
         )
+    }
+}
+
+@Composable
+private fun CompactTextField(
+    value: String,
+    label: String,
+    placeholder: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val palette = LocalPrismColors.current
+    Row(
+        modifier = modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(palette.bg)
+            .border(1.dp, palette.border, RoundedCornerShape(10.dp))
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Text(label, style = MaterialTheme.typography.labelSmall, color = palette.textSecondary)
+        Box(modifier = Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+            if (value.isEmpty()) {
+                Text(placeholder, style = MaterialTheme.typography.bodySmall, color = palette.textSecondary.copy(alpha = 0.7f))
+            }
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.titleSmall.tabular().copy(color = palette.textPrimary, fontWeight = FontWeight.Bold),
+                cursorBrush = SolidColor(palette.accent),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
 
