@@ -516,7 +516,11 @@ class DroidCamStreamServer(
             var waitingForKey = true
             var sentConfig = false
             while (currentCoroutineContext().isActive && !socket.isClosed && !socket.isOutputShutdown) {
-                val pkt = withTimeoutOrNull(1_500L) { inbox.receive() } ?: run { onRequestKeyFrame(); continue }
+                val pkt = withTimeoutOrNull(1_500L) { inbox.receive() }
+                if (pkt == null) {
+                    onRequestKeyFrame()
+                    continue
+                }
                 if (waitingForKey) {
                     if (!pkt.isKeyFrame) continue
                     waitingForKey = false
