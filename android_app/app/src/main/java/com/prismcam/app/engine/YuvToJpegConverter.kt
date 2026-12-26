@@ -3,12 +3,12 @@ package com.prismcam.app.engine
 import android.graphics.ImageFormat
 import android.graphics.Rect
 import android.graphics.YuvImage
-import androidx.camera.core.ImageProxy
+import android.media.Image
 import java.io.ByteArrayOutputStream
 
 /**
- * Low-allocation YUV_420_888 -> NV21 -> JPEG converter with direct YUV rotation & mirroring.
- * Eliminates Bitmap decode/allocate/re-encode overhead for smooth 30/60 FPS streaming.
+ * Low-allocation YUV_420_888 -> NV21 -> JPEG converter operating directly on android.media.Image
+ * (zero CameraX overhead) with direct YUV rotation & horizontal mirroring.
  */
 class YuvToJpegConverter {
 
@@ -21,17 +21,21 @@ class YuvToJpegConverter {
     private val compressRect = Rect()
 
     fun convert(
-        image: ImageProxy,
+        image: Image,
         quality: Int,
-        mirrorHorizontal: Boolean
+        rotationDegrees: Int = 0,
+        mirrorHorizontal: Boolean = false
     ): ByteArray? {
         return try {
+            val planes = image.planes
+            if (planes.size < 3) return null
+
             val width = image.width and 1.inv()
             val height = image.height and 1.inv()
             if (width <= 0 || height <= 0) return null
 
-            val nv21 = imageToNv21(image, width, height)
-            val rotation = ((image.imageInfo.rotationDegrees % 360) + 360) % 360
+            val nv21 = imageToNv21(planes, width, height)
+            val rotation = ((rotationDegrees % 360) + 360) % 360
 
             val encodeBuffer: ByteArray
             val outWidth: Int
@@ -67,7 +71,7 @@ class YuvToJpegConverter {
         }
     }
 
-    private fun imageToNv21(image: ImageProxy, width: Int, height: Int): ByteArray {
+    private fun imageToNv21(planes: Array<Image.Plane>, width: Int, height: Int): ByteArray {
         val ySize = width * height
         val uvSize = ySize / 2
         val requiredSize = ySize + uvSize
@@ -76,9 +80,9 @@ class YuvToJpegConverter {
             nv21Buffer = ByteArray(requiredSize)
         }
 
-        val yPlane = image.planes[0]
-        val uPlane = image.planes[1]
-        val vPlane = image.planes[2]
+        val yPlane = planes[0]
+        val uPlane = planes[1]
+        val vPlane = planes[2]
 
         val yBuffer = yPlane.buffer
         val uBuffer = uPlane.buffer
@@ -126,7 +130,7 @@ class YuvToJpegConverter {
             }
         }
 
-        // Interleave V, U bytes for NV21 format using reusable row scratch buffers
+        // Strict V, U interleaving for NV21 chroma plane (natural skin tones, zero blue-skin swap)
         val chromaHeight = height / 2
         val chromaWidth = width / 2
         val uRowStride = uPlane.rowStride
@@ -143,7 +147,6 @@ class YuvToJpegConverter {
             vRowBuffer = ByteArray(vRowStride)
         }
 
-        // Fast path: already semi-planar NV21-compatible VU layout
         if (uPixelStride == 2 && vPixelStride == 2 && vRowStride == uRowStride) {
             for (row in 0 until chromaHeight) {
                 val uStart = row * uRowStride
@@ -206,9 +209,7 @@ class YuvToJpegConverter {
 
         val swap = rotationDegrees == 90 || rotationDegrees == 270
         val outWidth = if (swap) height else width
-        val outHeight = if (swap) width else height
 
-        // Transform Y plane
         var srcIdx = 0
         for (sy in 0 until height) {
             for (sx in 0 until width) {
@@ -239,7 +240,6 @@ class YuvToJpegConverter {
             }
         }
 
-        // Transform interleaved VU chroma plane (2 bytes per 2x2 block)
         val cw = width / 2
         val ch = height / 2
         val outCw = outWidth / 2

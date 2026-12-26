@@ -129,11 +129,18 @@ enum class VideoCodec(val label: String, val wireName: String) {
     MJPEG("MJPEG (Universal)", "MJPEG")
 }
 
-// Static crisp quality presets (NEVER adaptive throttling)
-enum class QualityPreset(val label: String, val bitrateScale: Float, val jpegQuality: Int) {
-    STANDARD("Standard", 0.85f, 82),
-    HIGH("High", 1.0f, 88),
-    ULTRA("Ultra", 1.25f, 92)
+// Static crisp quality presets for MJPEG fallback (NEVER adaptive throttling)
+enum class QualityPreset(val label: String, val jpegQuality: Int) {
+    STANDARD("Standard", 82),
+    HIGH("High", 88),
+    ULTRA("Ultra", 92)
+}
+
+enum class H264BitratePreset(val mbps: Int, val label: String) {
+    M16(16, "16M"),
+    M28(28, "28M"),
+    M45(45, "45M"),
+    M60(60, "60M")
 }
 
 enum class FocusMode(val label: String) {
@@ -158,6 +165,7 @@ data class StreamConfig(
     val resolution: StreamResolution = StreamResolution.FHD_1080,
     val targetFps: Int = 60,
     val codec: VideoCodec = VideoCodec.H264,
+    val h264BitrateMbps: Int = 28,
     val qualityPreset: QualityPreset = QualityPreset.HIGH,
     val jpegQuality: Int = 88,
     val port: Int = 4747,
@@ -180,7 +188,10 @@ data class StreamConfig(
     val zoomRatio: Float = 1.0f,
     val thermalWarningEnabled: Boolean = true,
     val connectionMode: ConnectionMode = ConnectionMode.WIFI_LAN
-)
+) {
+    val effectiveH264BitrateBps: Int
+        get() = h264BitrateMbps.coerceIn(16, 60) * 1_000_000
+}
 
 @Immutable
 data class ExposureRangeInfo(

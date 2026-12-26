@@ -12,7 +12,8 @@ import android.os.Binder
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
-import androidx.camera.view.PreviewView
+import android.util.Size
+import android.view.TextureView
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleService
@@ -27,6 +28,7 @@ import com.prismcam.app.model.FocusMode
 import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamResolution
 import com.prismcam.app.model.StreamTelemetry
+import com.prismcam.app.model.VideoCodec
 import com.prismcam.app.model.WhiteBalancePreset
 import com.prismcam.app.util.BatteryMonitor
 import com.prismcam.app.util.NetworkUtils
@@ -58,6 +60,12 @@ class PrismCamService : LifecycleService() {
     private var isTestCameraActive = false
     @Volatile
     private var lastAudioEmitMs = 0L
+    @Volatile
+    private var clientSizeOverride: Size? = null
+    @Volatile
+    private var clientFpsOverride: Int? = null
+    @Volatile
+    private var lastHintedCodec: VideoCodec? = null
 
     private val _config = MutableStateFlow(StreamConfig(micMuted = true)) // Mic OFF by default
     val config: StateFlow<StreamConfig> = _config.asStateFlow()
@@ -131,13 +139,29 @@ class PrismCamService : LifecycleService() {
             isTestCameraActive = false
             promoteToForeground()
             acquireLocks()
+            val cfg = _config.value
+            // Strictly H.264 dual-surface (no ImageReader!) whenever an H.264 client is attached;
+            // MJPEG ImageReader(maxImages = 2) ONLY when MJPEG-only clients are connected.
+            val activeCodec = when {
+                h264 > 0 -> VideoCodec.H264
+                mjpeg > 0 -> VideoCodec.MJPEG
+                else -> lastHintedCodec ?: cfg.codec
+            }
+            val sizeOverride = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode)
+            val fpsOverride = clientFpsOverride
             cameraEngine.setStreamingEnabled(true)
-            cameraEngine.bind(this, _config.value, withAnalysis = true, forceRebind = !cameraEngine.isBound())
-            if (!_config.value.micMuted) {
+            cameraEngine.start(
+                config = cfg,
+                withStream = true,
+                streamCodec = activeCodec,
+                sizeOverride = sizeOverride,
+                fpsOverride = fpsOverride
+            )
+            if (!cfg.micMuted) {
                 audioMonitor.setMuted(false)
                 audioMonitor.start()
             }
-            syncServerMeta(streamingOverride = true)
+            syncServerMeta(streamingOverride = true, codecOverride = activeCodec)
 
             _telemetry.update {
                 it.copy(
@@ -151,10 +175,13 @@ class PrismCamService : LifecycleService() {
                 )
             }
         } else {
+            clientSizeOverride = null
+            clientFpsOverride = null
+            lastHintedCodec = null
             cameraEngine.setStreamingEnabled(false)
             syncServerMeta(streamingOverride = false)
             if (!isTestCameraActive) {
-                cameraEngine.unbind()
+                cameraEngine.stop()
                 audioMonitor.stop()
             }
             releaseLocks()
@@ -177,6 +204,17 @@ class PrismCamService : LifecycleService() {
         }
     }
 
+    private fun clampClientSizeOverride(requested: Size?, mode: ConnectionMode): Size? {
+        requested ?: return null
+        val w = maxOf(requested.width, requested.height)
+        val h = minOf(requested.width, requested.height)
+        return if (mode == ConnectionMode.WIFI_LAN && (w > 1920 || h > 1080)) {
+            Size(1920, 1080)
+        } else {
+            Size(w, h)
+        }
+    }
+
     private fun createHttpServer(port: Int): MjpegHttpServer = MjpegHttpServer(
         port = port,
         onClientCountChanged = { total, h264, mjpeg ->
@@ -189,6 +227,11 @@ class PrismCamService : LifecycleService() {
         },
         onH264ClientJoined = {
             cameraEngine.requestKeyFrame()
+        },
+        onStreamRequestHint = { isH264, reqSize, reqFps ->
+            lastHintedCodec = if (isH264) VideoCodec.H264 else VideoCodec.MJPEG
+            if (reqSize != null) clientSizeOverride = reqSize
+            if (reqFps != null) clientFpsOverride = reqFps.coerceIn(15, 60)
         }
     )
 
@@ -384,14 +427,16 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    private fun syncServerMeta(streamingOverride: Boolean? = null) {
+    private fun syncServerMeta(streamingOverride: Boolean? = null, codecOverride: VideoCodec? = null) {
         val cfg = _config.value
         val tel = _telemetry.value
+        val effectiveSize = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode)
+            ?: cfg.resolution.toLandscapeSize()
         httpServer.updateStatusMeta(
-            codec = cfg.codec.wireName,
-            width = cfg.resolution.width,
-            height = cfg.resolution.height,
-            targetFps = cfg.targetFps,
+            codec = (codecOverride ?: cfg.codec).wireName,
+            width = effectiveSize.width,
+            height = effectiveSize.height,
+            targetFps = clientFpsOverride ?: cfg.targetFps,
             mode = cfg.connectionMode.wireName,
             batteryPercent = tel.batteryPercent,
             micActive = !cfg.micMuted,
@@ -410,11 +455,17 @@ class PrismCamService : LifecycleService() {
     private fun hasCameraPermission(): Boolean =
         ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED
 
+    private fun currentActiveStreamCodec(): VideoCodec = when {
+        httpServer.hasH264Clients() -> VideoCodec.H264
+        httpServer.hasMjpegClients() -> VideoCodec.MJPEG
+        else -> _config.value.codec
+    }
+
     fun startTestCamera() {
         if (!hasCameraPermission() || httpServer.hasActiveClients()) return
         isTestCameraActive = true
         cameraEngine.setStreamingEnabled(false)
-        cameraEngine.bind(this, _config.value, withAnalysis = false, forceRebind = false)
+        cameraEngine.start(_config.value, withStream = false)
         _telemetry.update {
             it.copy(isTestCameraActive = true, isCameraActive = true, statusMessage = "PREVIEW")
         }
@@ -424,7 +475,7 @@ class PrismCamService : LifecycleService() {
         isTestCameraActive = false
         if (!httpServer.hasActiveClients()) {
             cameraEngine.setStreamingEnabled(false)
-            cameraEngine.unbind()
+            cameraEngine.stop()
             audioMonitor.stop()
             _telemetry.update {
                 it.copy(isTestCameraActive = false, isCameraActive = false, statusMessage = "WAITING")
@@ -432,49 +483,51 @@ class PrismCamService : LifecycleService() {
         }
     }
 
-    fun attachPreviewView(previewView: PreviewView?, forceRefreshSurface: Boolean = false) {
-        cameraEngine.attachPreviewView(previewView, forceRefreshSurface = forceRefreshSurface)
-        if (previewView != null && (httpServer.hasActiveClients() || isTestCameraActive)) {
+    fun attachPreviewView(textureView: TextureView?) {
+        cameraEngine.attachPreviewView(textureView)
+        if (textureView != null && (httpServer.hasActiveClients() || isTestCameraActive)) {
             if (!cameraEngine.isBound() && hasCameraPermission()) {
-                cameraEngine.bind(
-                    this,
-                    _config.value,
-                    withAnalysis = httpServer.hasActiveClients(),
-                    forceRebind = true
+                val cfg = _config.value
+                cameraEngine.start(
+                    config = cfg,
+                    withStream = httpServer.hasActiveClients(),
+                    streamCodec = currentActiveStreamCodec(),
+                    sizeOverride = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode),
+                    fpsOverride = clientFpsOverride
                 )
             }
         }
     }
 
-    fun detachPreviewView(previewView: PreviewView) {
-        cameraEngine.detachPreviewView(previewView)
+    fun detachPreviewView(textureView: TextureView) {
+        cameraEngine.detachPreviewView(textureView)
     }
 
-    fun onUiResume(previewView: PreviewView?) {
+    fun onUiResume(textureView: TextureView?) {
         if (!httpServer.hasActiveClients() && !isTestCameraActive) {
-            cameraEngine.unbind()
+            cameraEngine.stop()
             return
         }
         if (!hasCameraPermission()) return
-        if (previewView != null) {
-            cameraEngine.attachPreviewView(previewView, forceRefreshSurface = true)
+        if (textureView != null) {
+            cameraEngine.attachPreviewView(textureView)
         }
         if (!cameraEngine.isBound()) {
-            cameraEngine.bind(
-                this,
-                _config.value,
-                withAnalysis = httpServer.hasActiveClients(),
-                forceRebind = true
+            val cfg = _config.value
+            cameraEngine.start(
+                config = cfg,
+                withStream = httpServer.hasActiveClients(),
+                streamCodec = currentActiveStreamCodec(),
+                sizeOverride = clampClientSizeOverride(clientSizeOverride, cfg.connectionMode),
+                fpsOverride = clientFpsOverride
             )
-        } else {
-            cameraEngine.refreshPreviewSurface()
         }
     }
 
     fun onUiStop() {
         if (!httpServer.hasActiveClients()) {
             isTestCameraActive = false
-            cameraEngine.unbind()
+            cameraEngine.stop()
             audioMonitor.stop()
             _telemetry.update {
                 it.copy(isTestCameraActive = false, isCameraActive = false, statusMessage = "WAITING")
@@ -484,8 +537,11 @@ class PrismCamService : LifecycleService() {
 
     fun stopAllSessions() {
         isTestCameraActive = false
+        clientSizeOverride = null
+        clientFpsOverride = null
+        lastHintedCodec = null
         cameraEngine.setStreamingEnabled(false)
-        cameraEngine.unbind()
+        cameraEngine.stop()
         audioMonitor.stop()
         releaseLocks()
         httpServer.stop()
@@ -528,14 +584,27 @@ class PrismCamService : LifecycleService() {
             if (cameraEngine.isBound()) {
                 cameraEngine.updateLiveConfig(updated)
             } else if (hasCameraPermission()) {
-                cameraEngine.bind(
-                    this,
-                    updated,
-                    withAnalysis = httpServer.hasActiveClients(),
-                    forceRebind = true
+                cameraEngine.start(
+                    config = updated,
+                    withStream = httpServer.hasActiveClients(),
+                    streamCodec = currentActiveStreamCodec(),
+                    sizeOverride = clampClientSizeOverride(clientSizeOverride, updated.connectionMode),
+                    fpsOverride = clientFpsOverride
                 )
             }
         }
+    }
+
+    fun onPreviewSurfaceAvailable(tv: TextureView, st: android.graphics.SurfaceTexture, w: Int, h: Int) {
+        cameraEngine.onPreviewSurfaceAvailable(tv, st, w, h)
+    }
+
+    fun onPreviewSurfaceSizeChanged(tv: TextureView, w: Int, h: Int) {
+        cameraEngine.onPreviewSurfaceSizeChanged(tv, w, h)
+    }
+
+    fun onPreviewSurfaceDestroyed(st: android.graphics.SurfaceTexture) {
+        cameraEngine.onPreviewSurfaceDestroyed(st)
     }
 
     fun setZoomRatio(ratio: Float) {
@@ -587,7 +656,7 @@ class PrismCamService : LifecycleService() {
         val path = if (cfg.codec.wireName == "H264") "/h264" else "/video"
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("PrismCam v3.3 • Live (${cfg.codec.wireName})")
+            .setContentTitle("PrismCam v3.4 • Live (${cfg.codec.wireName})")
             .setContentText("http://$ip:${cfg.port}$path")
             .setColor(cfg.theme.accentHex.toInt())
             .setOngoing(true)

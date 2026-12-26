@@ -33,6 +33,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.prismcam.app.model.ConnectionMode
 import com.prismcam.app.model.FocusMode
+import com.prismcam.app.model.H264BitratePreset
 import com.prismcam.app.model.PrismThemeId
 import com.prismcam.app.model.QualityPreset
 import com.prismcam.app.model.StreamConfig
@@ -68,7 +69,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Text("Settings", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-        Text("PrismCam v3.0 • Swipe right for Hub", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+        Text("PrismCam v3.4 • Camera2 • Swipe right for Hub", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
 
         // 1. Video & Stream
         BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
@@ -138,7 +139,28 @@ fun SettingsScreen(
             }
 
             Spacer(modifier = Modifier.height(14.dp))
-            Text("Quality Profile", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("H.264 Bitrate", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                Text("${config.h264BitrateMbps} Mbps", style = MaterialTheme.typography.labelMedium.tabular(), color = palette.accent)
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                H264BitratePreset.entries.forEach { br ->
+                    SelectablePillButton(
+                        text = br.label,
+                        selected = config.h264BitrateMbps == br.mbps,
+                        onClick = { onUpdateConfig { it.copy(h264BitrateMbps = br.mbps) } },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            Text("MJPEG Quality", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
             Spacer(modifier = Modifier.height(6.dp))
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 QualityPreset.entries.forEach { preset ->
@@ -305,7 +327,7 @@ fun SettingsScreen(
             )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "PrismCam v3.0 • Android 8–17 compatible • Zero cloud relay",
+                text = "PrismCam v3.4 • Native Camera2 • Android 8–17 • Zero cloud relay",
                 style = MaterialTheme.typography.bodySmall,
                 color = palette.textSecondary
             )

@@ -138,7 +138,7 @@ fun HubScreen(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 Text(text = "PrismCam Hub", style = MaterialTheme.typography.headlineSmall, color = palette.textPrimary)
-                Text(text = "v3.3 • Swipe left for Settings", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
+                Text(text = "v3.4 • Camera2 • Swipe left for Settings", style = MaterialTheme.typography.bodySmall, color = palette.textSecondary)
             }
             Box(
                 modifier = Modifier

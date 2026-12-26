@@ -13,11 +13,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Zero-copy hardware H.264 (video/avc) Annex-B encoder using MediaCodec.createInputSurface().
  *
- * Feeding CameraX frames straight onto COLOR_FormatSurface eliminates ALL CPU YUV-to-NV12/NV21
- * byte copying, completely exterminates U/V chroma plane swap (blue-skin) bugs, minimizes
- * battery/RAM usage, and unlocks rock-solid 1080p60 (Wi-Fi) / 4K60 (USB).
- *
- * Prepends cached SPS/PPS NAL units onto every IDR keyframe so PC clients join immediately.
+ * Fed directly by pure native Camera2 ISP frames on COLOR_FormatSurface:
+ * - Zero CPU YUV copying & zero U/V chroma plane swap
+ * - H.264 High Profile on API 29+ (with mandatory KEY_MAX_B_FRAMES = 0); Baseline on API 26–28
+ * - BITRATE_MODE_VBR with automatic fallback to BITRATE_MODE_CBR
+ * - Supports 16 / 28 / 45 / 60 Mbps crisp bitrate options clamped to hardware capabilities
+ * - Prepends cached SPS/PPS Annex-B NAL units onto IDR keyframes for instant PC join
  */
 class H264HardwareEncoder(
     private val onEncodedChunk: (bytes: ByteArray, isKeyFrame: Boolean, latencyMs: Int) -> Unit
@@ -30,7 +31,7 @@ class H264HardwareEncoder(
     private var configuredWidth = 0
     private var configuredHeight = 0
     private var configuredFps = 60
-    private var currentBitrateBps = 12_000_000
+    private var currentBitrateBps = DEFAULT_BITRATE_BPS
     private var spsPps: ByteArray? = null
 
     private val bufferInfo = MediaCodec.BufferInfo()
@@ -40,7 +41,7 @@ class H264HardwareEncoder(
         val evenW = (width and 1.inv()).coerceAtLeast(320)
         val evenH = (height and 1.inv()).coerceAtLeast(240)
         val safeFps = fps.coerceIn(15, 60)
-        val safeBitrate = bitrateBps.coerceIn(2_000_000, 45_000_000)
+        val safeBitrate = bitrateBps.coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
 
         val existingSurface = inputSurface
         if (codec != null &&
@@ -58,37 +59,138 @@ class H264HardwareEncoder(
 
         stop()
 
+        val encoder = try {
+            MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        } catch (e: Exception) {
+            Log.e(TAG, "Unable to instantiate video/avc MediaCodec", e)
+            return null
+        }
+
         return try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, evenW, evenH).apply {
-                setInteger(
-                    MediaFormat.KEY_COLOR_FORMAT,
-                    MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            val avcCaps = try {
+                encoder.codecInfo.getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            } catch (_: Exception) {
+                null
+            }
+            val bitrateRange = avcCaps?.videoCapabilities?.bitrateRange
+            val clampedBitrate = if (bitrateRange != null) {
+                safeBitrate.coerceIn(bitrateRange.lower, bitrateRange.upper)
+            } else {
+                safeBitrate
+            }
+            val supportsVbr = avcCaps?.encoderCapabilities?.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            ) == true
+            val supportsCbr = avcCaps?.encoderCapabilities?.isBitrateModeSupported(
+                MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            ) == true
+
+            if (avcCaps?.videoCapabilities?.isSizeSupported(evenW, evenH) == false) {
+                Log.w(TAG, "Encoder reports ${evenW}x${evenH} unsupported; attempting configure anyway")
+            }
+
+            val preferredProfileLevel = chooseProfileLevel(avcCaps, evenW, evenH, safeFps)
+            val preferredMode = when {
+                supportsVbr -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                supportsCbr -> MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+                else -> null
+            }
+
+            val attempts = buildList {
+                // Attempt 1: High profile (API 29+) or Baseline (API 26–28) with VBR -> CBR fallback
+                add(
+                    buildFormat(
+                        width = evenW,
+                        height = evenH,
+                        fps = safeFps,
+                        bitrateBps = clampedBitrate,
+                        bitrateMode = preferredMode,
+                        profile = preferredProfileLevel?.first,
+                        level = preferredProfileLevel?.second,
+                        includeLowLatency = true
+                    )
                 )
-                setInteger(MediaFormat.KEY_BIT_RATE, safeBitrate)
-                setInteger(MediaFormat.KEY_FRAME_RATE, safeFps)
-                setInteger(MediaFormat.KEY_OPERATING_RATE, safeFps)
-                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
-                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
-                setInteger(
-                    MediaFormat.KEY_BITRATE_MODE,
-                    MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
-                )
-                // MANDATORY 0 B-frames for zero-reorder <100ms streaming latency
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                // Attempt 2: CBR fallback without explicit High profile
+                if (supportsCbr && preferredMode != MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR) {
+                    add(
+                        buildFormat(
+                            width = evenW,
+                            height = evenH,
+                            fps = safeFps,
+                            bitrateBps = clampedBitrate,
+                            bitrateMode = MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR,
+                            profile = null,
+                            level = null,
+                            includeLowLatency = true
+                        )
+                    )
                 } else {
-                    setInteger(
-                        MediaFormat.KEY_PROFILE,
-                        MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline
+                    add(
+                        buildFormat(
+                            width = evenW,
+                            height = evenH,
+                            fps = safeFps,
+                            bitrateBps = clampedBitrate,
+                            bitrateMode = preferredMode,
+                            profile = null,
+                            level = null,
+                            includeLowLatency = true
+                        )
                     )
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                // Attempt 3: Minimal universal fallback
+                add(
+                    buildFormat(
+                        width = evenW,
+                        height = evenH,
+                        fps = safeFps,
+                        bitrateBps = clampedBitrate,
+                        bitrateMode = null,
+                        profile = null,
+                        level = null,
+                        includeLowLatency = false
+                    )
+                )
+            }
+
+            var configured = false
+            var lastError: Exception? = null
+            for ((idx, fmt) in attempts.withIndex()) {
+                try {
+                    encoder.configure(fmt, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                    configured = true
+                    if (idx > 0) {
+                        Log.w(TAG, "H.264 encoder configured using fallback attempt #${idx + 1}")
+                    } else {
+                        val modeName = when (preferredMode) {
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR -> "VBR"
+                            MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR -> "CBR"
+                            else -> "DEFAULT"
+                        }
+                        val profileName = when (preferredProfileLevel?.first) {
+                            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh -> "High"
+                            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline -> "Baseline"
+                            else -> "Auto"
+                        }
+                        Log.i(
+                            TAG,
+                            "Configured H.264 ${evenW}x${evenH}@${safeFps} profile=$profileName mode=$modeName bitrate=${clampedBitrate / 1_000_000} Mbps"
+                        )
+                    }
+                    break
+                } catch (e: Exception) {
+                    lastError = e
+                    try {
+                        encoder.reset()
+                    } catch (_: Exception) {
+                    }
                 }
             }
 
-            val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
-            encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+            if (!configured) {
+                throw lastError ?: IllegalStateException("All H.264 encoder configure attempts failed")
+            }
+
             val surface = encoder.createInputSurface()
             encoder.start()
 
@@ -97,7 +199,7 @@ class H264HardwareEncoder(
             configuredWidth = evenW
             configuredHeight = evenH
             configuredFps = safeFps
-            currentBitrateBps = safeBitrate
+            currentBitrateBps = clampedBitrate
             spsPps = null
             running.set(true)
 
@@ -107,25 +209,123 @@ class H264HardwareEncoder(
                 start()
             }
 
-            Log.i(TAG, "Started zero-copy Surface H.264 encoder ${evenW}x${evenH}@${safeFps} (${safeBitrate / 1_000_000} Mbps)")
             surface
         } catch (e: Exception) {
             Log.e(TAG, "Failed to start Surface H.264 encoder", e)
+            try {
+                encoder.release()
+            } catch (_: Exception) {
+            }
             stop()
             null
         }
     }
 
+    private fun buildFormat(
+        width: Int,
+        height: Int,
+        fps: Int,
+        bitrateBps: Int,
+        bitrateMode: Int?,
+        profile: Int?,
+        level: Int?,
+        includeLowLatency: Boolean
+    ): MediaFormat {
+        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
+            setInteger(MediaFormat.KEY_BIT_RATE, bitrateBps)
+            setInteger(MediaFormat.KEY_FRAME_RATE, fps)
+            setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            if (bitrateMode != null) {
+                setInteger(MediaFormat.KEY_BITRATE_MODE, bitrateMode)
+            }
+            if (profile != null) {
+                setInteger(MediaFormat.KEY_PROFILE, profile)
+            }
+            if (level != null) {
+                setInteger(MediaFormat.KEY_LEVEL, level)
+            }
+            if (includeLowLatency) {
+                setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
+                setInteger(MediaFormat.KEY_PRIORITY, 0) // Realtime priority
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    // Mandatory 0 B-frames for zero-reorder low-latency streaming
+                    setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
+                }
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    setInteger(MediaFormat.KEY_LATENCY, 0)
+                }
+            }
+        }
+    }
+
+    private fun chooseProfileLevel(
+        caps: MediaCodecInfo.CodecCapabilities?,
+        width: Int,
+        height: Int,
+        fps: Int
+    ): Pair<Int, Int?>? {
+        val levels = caps?.profileLevels ?: return if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline to null
+        } else {
+            null
+        }
+
+        // On API 26–28 KEY_MAX_B_FRAMES does not exist, so Baseline guarantees zero B-frame reordering lag
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            val baseline = levels
+                .filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline }
+                .maxByOrNull { it.level }
+            return MediaCodecInfo.CodecProfileLevel.AVCProfileBaseline to baseline?.level
+        }
+
+        val pixels = width * height
+        val neededLevel = when {
+            pixels >= 3840 * 2160 && fps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel52
+            pixels >= 2560 * 1440 -> MediaCodecInfo.CodecProfileLevel.AVCLevel51
+            pixels >= 1920 * 1080 && fps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel42
+            pixels >= 1920 * 1080 -> MediaCodecInfo.CodecProfileLevel.AVCLevel4
+            fps >= 50 -> MediaCodecInfo.CodecProfileLevel.AVCLevel32
+            else -> MediaCodecInfo.CodecProfileLevel.AVCLevel31
+        }
+
+        val highLevels = levels.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileHigh }
+        if (highLevels.isNotEmpty()) {
+            val chosen = highLevels
+                .filter { it.level >= neededLevel }
+                .minByOrNull { it.level }
+                ?: highLevels.maxByOrNull { it.level }
+            return MediaCodecInfo.CodecProfileLevel.AVCProfileHigh to chosen?.level
+        }
+
+        val mainLevels = levels.filter { it.profile == MediaCodecInfo.CodecProfileLevel.AVCProfileMain }
+        if (mainLevels.isNotEmpty()) {
+            val chosen = mainLevels
+                .filter { it.level >= neededLevel }
+                .minByOrNull { it.level }
+                ?: mainLevels.maxByOrNull { it.level }
+            return MediaCodecInfo.CodecProfileLevel.AVCProfileMain to chosen?.level
+        }
+
+        return null
+    }
+
     @Synchronized
     fun setBitrate(newBitrateBps: Int) {
         val encoder = codec ?: return
-        val clamped = newBitrateBps.coerceIn(2_000_000, 45_000_000)
+        val clamped = newBitrateBps.coerceIn(MIN_BITRATE_BPS, MAX_BITRATE_BPS)
         try {
+            val avcRange = encoder.codecInfo
+                .getCapabilitiesForType(MediaFormat.MIMETYPE_VIDEO_AVC)
+                .videoCapabilities
+                ?.bitrateRange
+            val target = if (avcRange != null) clamped.coerceIn(avcRange.lower, avcRange.upper) else clamped
             val params = Bundle().apply {
-                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped)
+                putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, target)
             }
             encoder.setParameters(params)
-            currentBitrateBps = clamped
+            currentBitrateBps = target
+            Log.i(TAG, "Updated live H.264 bitrate to ${target / 1_000_000} Mbps")
         } catch (_: Exception) {
             // Optional on some chipsets
         }
@@ -141,13 +341,6 @@ class H264HardwareEncoder(
             encoder.setParameters(params)
         } catch (_: Exception) {
             // Ignored
-        }
-    }
-
-    @Synchronized
-    fun releaseSurfaceIfMatches(surface: Surface) {
-        if (inputSurface === surface) {
-            stop()
         }
     }
 
@@ -168,14 +361,17 @@ class H264HardwareEncoder(
                         val fmt = encoder.outputFormat
                         val csd0 = fmt.getByteBuffer("csd-0")
                         val csd1 = fmt.getByteBuffer("csd-1")
-                        if (csd0 != null) {
-                            val b0 = ByteArray(csd0.remaining()).also { csd0.get(it) }
-                            val b1 = if (csd1 != null) {
-                                ByteArray(csd1.remaining()).also { csd1.get(it) }
-                            } else {
-                                ByteArray(0)
-                            }
-                            spsPps = b0 + b1
+                        val b0 = csd0?.duplicate()?.let { buf ->
+                            ByteArray(buf.remaining()).also { buf.get(it) }
+                        } ?: ByteArray(0)
+                        val b1 = csd1?.duplicate()?.let { buf ->
+                            ByteArray(buf.remaining()).also { buf.get(it) }
+                        } ?: ByteArray(0)
+                        if (b0.isNotEmpty() || b1.isNotEmpty()) {
+                            val combined = ByteArray(b0.size + b1.size)
+                            System.arraycopy(b0, 0, combined, 0, b0.size)
+                            System.arraycopy(b1, 0, combined, b0.size, b1.size)
+                            spsPps = combined
                         }
                     } catch (_: Exception) {
                     }
@@ -203,7 +399,7 @@ class H264HardwareEncoder(
                                 spsPps = chunk
                             } else if (isKey) {
                                 val header = spsPps
-                                if (header != null && header.isNotEmpty()) {
+                                if (header != null && header.isNotEmpty() && !containsSpsNal(chunk)) {
                                     val combined = ByteArray(header.size + chunk.size)
                                     System.arraycopy(header, 0, combined, 0, header.size)
                                     System.arraycopy(chunk, 0, combined, header.size, chunk.size)
@@ -228,6 +424,22 @@ class H264HardwareEncoder(
         }
     }
 
+    private fun containsSpsNal(data: ByteArray): Boolean {
+        val scanLimit = minOf(data.size - 4, 128)
+        var i = 0
+        while (i < scanLimit) {
+            if (data[i].toInt() == 0 && data[i + 1].toInt() == 0) {
+                if (data[i + 2].toInt() == 1) {
+                    if ((data[i + 3].toInt() and 0x1F) == 7) return true
+                } else if (i + 4 < data.size && data[i + 2].toInt() == 0 && data[i + 3].toInt() == 1) {
+                    if ((data[i + 4].toInt() and 0x1F) == 7) return true
+                }
+            }
+            i++
+        }
+        return false
+    }
+
     @Synchronized
     fun stop() {
         running.set(false)
@@ -238,6 +450,8 @@ class H264HardwareEncoder(
         val surface = inputSurface
         inputSurface = null
         spsPps = null
+        configuredWidth = 0
+        configuredHeight = 0
 
         if (t != null && t !== Thread.currentThread()) {
             try {
@@ -265,5 +479,8 @@ class H264HardwareEncoder(
 
     companion object {
         private const val TAG = "H264HardwareEncoder"
+        private const val MIN_BITRATE_BPS = 2_000_000
+        private const val DEFAULT_BITRATE_BPS = 28_000_000
+        private const val MAX_BITRATE_BPS = 65_000_000
     }
 }

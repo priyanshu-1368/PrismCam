@@ -1,7 +1,8 @@
 package com.prismcam.app.ui.screens
 
+import android.graphics.SurfaceTexture
+import android.view.TextureView
 import android.view.ViewGroup
-import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
@@ -113,9 +114,12 @@ import kotlin.math.roundToInt
 fun ViewfinderScreen(
     config: StreamConfig,
     telemetry: StreamTelemetry,
-    onAttachPreview: (PreviewView) -> Unit,
-    onDetachPreview: (PreviewView) -> Unit,
-    onLifecycleResume: (PreviewView?) -> Unit,
+    onAttachPreview: (TextureView) -> Unit,
+    onDetachPreview: (TextureView) -> Unit,
+    onSurfaceAvailable: (TextureView, SurfaceTexture, Int, Int) -> Unit,
+    onSurfaceSizeChanged: (TextureView, Int, Int) -> Unit,
+    onSurfaceDestroyed: (SurfaceTexture) -> Unit,
+    onLifecycleResume: (TextureView?) -> Unit,
     onLifecycleStop: () -> Unit,
     onBackToHub: () -> Unit,
     onTapToFocus: (Float, Float, Boolean) -> Unit,
@@ -133,7 +137,7 @@ fun ViewfinderScreen(
     val palette = LocalPrismColors.current
     val haptic = LocalHapticFeedback.current
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
-    var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
+    var previewViewRef by remember { mutableStateOf<TextureView?>(null) }
     // ALWAYS-VISIBLE HUD while streaming (only hidden during explicit OLED blackout)
     var controlsVisible by remember { mutableStateOf(true) }
     var evExpanded by remember { mutableStateOf(false) }
@@ -207,17 +211,20 @@ fun ViewfinderScreen(
             .background(Color.Black)
             .onSizeChanged { containerSize = it }
     ) {
-        // 1. Unified CameraX Preview + Conflict-Free Multi-Touch Pinch-to-Zoom + Tap/Long-Press
+        // 1. Native Camera2 TextureView Preview + Conflict-Free Multi-Touch Pinch-to-Zoom + Tap/Long-Press
         StableCameraPreview(
             mirrorEnabled = config.mirrorEnabled,
             pinchEnabled = config.pinchToZoomEnabled,
             minZoom = telemetry.minZoomRatio,
             maxZoom = telemetry.maxZoomRatio,
             getCurrentZoom = { liveZoom },
-            onPreviewCreated = { pv ->
-                previewViewRef = pv
-                onAttachPreview(pv)
+            onPreviewCreated = { tv ->
+                previewViewRef = tv
+                onAttachPreview(tv)
             },
+            onSurfaceAvailable = onSurfaceAvailable,
+            onSurfaceSizeChanged = onSurfaceSizeChanged,
+            onSurfaceDestroyed = onSurfaceDestroyed,
             onPinchZoom = { newZoom ->
                 applyZoom(newZoom, showRuler = true)
             },
@@ -364,7 +371,10 @@ private fun StableCameraPreview(
     minZoom: Float,
     maxZoom: Float,
     getCurrentZoom: () -> Float,
-    onPreviewCreated: (PreviewView) -> Unit,
+    onPreviewCreated: (TextureView) -> Unit,
+    onSurfaceAvailable: (TextureView, SurfaceTexture, Int, Int) -> Unit,
+    onSurfaceSizeChanged: (TextureView, Int, Int) -> Unit,
+    onSurfaceDestroyed: (SurfaceTexture) -> Unit,
     onPinchZoom: (Float) -> Unit,
     onSingleTap: (Offset) -> Unit,
     onLongPress: (Offset) -> Unit,
@@ -372,18 +382,34 @@ private fun StableCameraPreview(
 ) {
     AndroidView(
         factory = { ctx ->
-            PreviewView(ctx).apply {
+            TextureView(ctx).apply {
+                val tv = this
                 layoutParams = ViewGroup.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
-                implementationMode = PreviewView.ImplementationMode.COMPATIBLE
-                scaleType = PreviewView.ScaleType.FILL_CENTER
-                onPreviewCreated(this)
+                isOpaque = true
+                surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                    override fun onSurfaceTextureAvailable(surface: SurfaceTexture, width: Int, height: Int) {
+                        onSurfaceAvailable(tv, surface, width, height)
+                    }
+
+                    override fun onSurfaceTextureSizeChanged(surface: SurfaceTexture, width: Int, height: Int) {
+                        onSurfaceSizeChanged(tv, width, height)
+                    }
+
+                    override fun onSurfaceTextureDestroyed(surface: SurfaceTexture): Boolean {
+                        onSurfaceDestroyed(surface)
+                        return true
+                    }
+
+                    override fun onSurfaceTextureUpdated(surface: SurfaceTexture) = Unit
+                }
+                onPreviewCreated(tv)
             }
         },
-        update = { pv ->
-            pv.scaleX = if (mirrorEnabled) -1f else 1f
+        update = { tv ->
+            tv.scaleX = if (mirrorEnabled) -1f else 1f
         },
         modifier = modifier.pointerInput(pinchEnabled, minZoom, maxZoom) {
             // Unified gesture recognizer: multi-touch pinch NEVER triggers single-tap HUD toggle!

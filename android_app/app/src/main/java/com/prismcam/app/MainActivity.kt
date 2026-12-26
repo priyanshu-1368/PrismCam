@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.os.IBinder
+import android.view.TextureView
 import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
@@ -19,7 +20,6 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.camera.view.PreviewView
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -159,7 +159,7 @@ private fun PrismCamRoot(
 
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 2 })
     var showViewfinder by remember { mutableStateOf(false) }
-    var activePreviewView by remember { mutableStateOf<PreviewView?>(null) }
+    var activePreviewView by remember { mutableStateOf<TextureView?>(null) }
     var previousStreamingState by remember { mutableStateOf(false) }
     var lastBackPressMs by remember { mutableLongStateOf(0L) }
 
@@ -248,7 +248,7 @@ private fun PrismCamRoot(
     LaunchedEffect(service, showViewfinder, activePreviewView) {
         val svc = service ?: return@LaunchedEffect
         if (showViewfinder) {
-            activePreviewView?.let { svc.attachPreviewView(it, forceRefreshSurface = true) }
+            activePreviewView?.let { svc.attachPreviewView(it) }
         }
     }
 
@@ -324,17 +324,27 @@ private fun PrismCamRoot(
             ViewfinderScreen(
                 config = config,
                 telemetry = telemetry,
-                onAttachPreview = { pv ->
-                    activePreviewView = pv
-                    service?.attachPreviewView(pv, forceRefreshSurface = true)
+                onAttachPreview = { tv ->
+                    activePreviewView = tv
+                    service?.attachPreviewView(tv)
                 },
-                onDetachPreview = { pv ->
-                    if (activePreviewView === pv) activePreviewView = null
-                    service?.detachPreviewView(pv)
+                onDetachPreview = { tv ->
+                    if (activePreviewView === tv) activePreviewView = null
+                    service?.detachPreviewView(tv)
                 },
-                onLifecycleResume = { pv ->
-                    if (pv != null) activePreviewView = pv
-                    service?.onUiResume(pv ?: activePreviewView)
+                onSurfaceAvailable = { tv, st, w, h ->
+                    activePreviewView = tv
+                    service?.onPreviewSurfaceAvailable(tv, st, w, h)
+                },
+                onSurfaceSizeChanged = { tv, w, h ->
+                    service?.onPreviewSurfaceSizeChanged(tv, w, h)
+                },
+                onSurfaceDestroyed = { st ->
+                    service?.onPreviewSurfaceDestroyed(st)
+                },
+                onLifecycleResume = { tv ->
+                    if (tv != null) activePreviewView = tv
+                    service?.onUiResume(tv ?: activePreviewView)
                 },
                 onLifecycleStop = { service?.onUiStop() },
                 onBackToHub = {

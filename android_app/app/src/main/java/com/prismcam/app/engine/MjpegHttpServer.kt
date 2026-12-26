@@ -4,6 +4,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.CoroutineStart
 import android.os.Build
 import android.os.SystemClock
+import android.util.Size
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -57,7 +58,8 @@ class MjpegHttpServer(
     private val port: Int = 4747,
     private val onClientCountChanged: ((total: Int, h264: Int, mjpeg: Int) -> Unit)? = null,
     private val onRemoteControl: ((action: String, value: String?) -> Boolean)? = null,
-    private val onH264ClientJoined: (() -> Unit)? = null
+    private val onH264ClientJoined: (() -> Unit)? = null,
+    private val onStreamRequestHint: ((isH264: Boolean, requestedSize: Size?, requestedFps: Int?) -> Unit)? = null
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var acceptJob: Job? = null
@@ -256,9 +258,24 @@ class MjpegHttpServer(
             val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
 
             when {
-                path == "/h264" -> streamH264(socket, output, remoteIp, droidCamFramed = false)
-                path.startsWith("/v5/video/avc") -> streamH264(socket, output, remoteIp, droidCamFramed = true)
-                path == "/video" || path == "/stream" || path == "/mjpeg" || path.startsWith("/v5/video/jpg") -> streamMjpeg(socket, output, remoteIp)
+                path == "/h264" -> {
+                    onStreamRequestHint?.invoke(true, null, null)
+                    streamH264(socket, output, remoteIp, droidCamFramed = false)
+                }
+                path.startsWith("/v5/video/avc") -> {
+                    val (sz, fps) = parseDroidCamStreamParams(path)
+                    onStreamRequestHint?.invoke(true, sz, fps)
+                    streamH264(socket, output, remoteIp, droidCamFramed = true)
+                }
+                path == "/video" || path == "/stream" || path == "/mjpeg" -> {
+                    onStreamRequestHint?.invoke(false, null, null)
+                    streamMjpeg(socket, output, remoteIp)
+                }
+                path.startsWith("/v5/video/jpg") -> {
+                    val (sz, fps) = parseDroidCamStreamParams(path)
+                    onStreamRequestHint?.invoke(false, sz, fps)
+                    streamMjpeg(socket, output, remoteIp)
+                }
                 path == "/snapshot" || path == "/shot.jpg" -> serveSnapshot(output)
                 path == "/status" -> serveStatusJson(output)
                 path == "/battery" -> servePlainText(output, statusBattery.get().toString())
@@ -272,6 +289,22 @@ class MjpegHttpServer(
         } finally {
             closeClientQuietly(socket)
         }
+    }
+
+    private fun parseDroidCamStreamParams(path: String): Pair<Size?, Int?> {
+        val sizeMatch = DROIDCAM_SIZE_REGEX.find(path)
+        val parsedSize = if (sizeMatch != null) {
+            val a = sizeMatch.groupValues[1].toIntOrNull() ?: 0
+            val b = sizeMatch.groupValues[2].toIntOrNull() ?: 0
+            val w = maxOf(a, b)
+            val h = minOf(a, b)
+            if (w in 320..3840 && h in 240..2160) Size(w, h) else null
+        } else {
+            null
+        }
+        val fpsMatch = DROIDCAM_FPS_REGEX.find(path)
+        val parsedFps = fpsMatch?.groupValues?.getOrNull(1)?.toIntOrNull()
+        return parsedSize to parsedFps
     }
 
     private fun parseQueryParams(query: String): Map<String, String> {
@@ -344,7 +377,7 @@ class MjpegHttpServer(
         try {
             val headers = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Server: PrismCam/3.1\r\n")
+                append("Server: PrismCam/3.4\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                 append("Pragma: no-cache\r\n")
@@ -444,7 +477,7 @@ class MjpegHttpServer(
         try {
             val headers = buildString {
                 append("HTTP/1.1 200 OK\r\n")
-                append("Server: PrismCam/3.0\r\n")
+                append("Server: PrismCam/3.4\r\n")
                 append("Access-Control-Allow-Origin: *\r\n")
                 append("Cache-Control: no-cache, no-store, must-revalidate\r\n")
                 append("Pragma: no-cache\r\n")
@@ -583,7 +616,7 @@ class MjpegHttpServer(
             else -> "720p"
         }
         val json = """
-            {"app":"PrismCam","version":"3.3","port":$port,"deviceModel":"$deviceModelName","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size},"zoom":${statusZoom.get()},"maxZoom":${statusMaxZoom.get()},"ev":${statusEv.get()},"flash":${statusFlash.get()},"mirror":${statusMirror.get()},"oled":${statusOled.get()},"wb":"${statusWb.get()}","focusMode":"${statusFocusMode.get()}"}
+            {"app":"PrismCam","version":"3.4","engine":"Camera2","port":$port,"deviceModel":"$deviceModelName","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size},"zoom":${statusZoom.get()},"maxZoom":${statusMaxZoom.get()},"ev":${statusEv.get()},"flash":${statusFlash.get()},"mirror":${statusMirror.get()},"oled":${statusOled.get()},"wb":"${statusWb.get()}","focusMode":"${statusFocusMode.get()}"}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
         val header = buildString {
@@ -667,6 +700,8 @@ class MjpegHttpServer(
     companion object {
         private const val BOUNDARY = "frame"
         private val CRLF = "\r\n".toByteArray(StandardCharsets.US_ASCII)
+        private val DROIDCAM_SIZE_REGEX = Regex("""(\d{3,4})x(\d{3,4})""")
+        private val DROIDCAM_FPS_REGEX = Regex("""/(24|25|30|50|60)(?:/|$)""")
 
         private val DASHBOARD_HTML = """
             <!DOCTYPE html>
@@ -674,7 +709,7 @@ class MjpegHttpServer(
             <head>
               <meta charset="UTF-8" />
               <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-              <title>PrismCam v3.0 • Live Feed</title>
+              <title>PrismCam v3.4 • Live Feed</title>
               <style>
                 body { background:#0B0D0C; color:#F8FAFC; font-family:system-ui,sans-serif; margin:0; padding:20px; display:flex; flex-direction:column; align-items:center; }
                 .card { background:#151817; border:1px solid #262B29; border-radius:20px; padding:12px 18px; width:100%; max-width:960px; display:flex; justify-content:space-between; margin-bottom:14px; }
@@ -684,7 +719,7 @@ class MjpegHttpServer(
               </style>
             </head>
             <body>
-              <div class="card"><span><b>PrismCam v3.0</b></span><span id="meta">Connecting...</span></div>
+              <div class="card"><span><b>PrismCam v3.4</b></span><span id="meta">Connecting...</span></div>
               <div class="stage"><img src="/video" alt="PrismCam MJPEG Fallback" /></div>
               <script>
                 async function p(){try{const d=await (await fetch('/status',{cache:'no-store'})).json();document.getElementById('meta').innerHTML='<strong>'+(d.active?'LIVE':'STANDBY')+'</strong> • '+d.deviceModel+' • '+d.codec+' • '+d.resolution+' '+d.fps+' FPS • Battery '+d.battery+'%';}catch(e){}}
