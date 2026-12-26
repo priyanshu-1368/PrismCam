@@ -905,6 +905,10 @@ class PrismCamService : LifecycleService() {
         }
 
         if (streamServer.hasActiveVideoClients() || isScreen) {
+            if (old.micMuted != updated.micMuted) {
+                // Dynamically sync FGS type mask on Android 14–17 when mic toggles mid-stream
+                promoteToForeground(isScreen = isScreen)
+            }
             startAudioIfNeeded(streamServer.metrics.value.audioClients, isScreen = isScreen)
         } else {
             audioMonitor.setMuted(updated.micMuted)
@@ -949,24 +953,35 @@ class PrismCamService : LifecycleService() {
 
     private fun promoteToForeground(isScreen: Boolean) {
         val notification = buildNotification(isScreen)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            val baseType = if (isScreen) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val baseType = if (isScreen) {
+                    if (cachedProjectionData == null) return
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                } else {
+                    if (!hasCameraPermission()) return
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                }
+                val hasMic = !_config.value.micMuted && ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.RECORD_AUDIO
+                ) == PackageManager.PERMISSION_GRANTED
+                val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMic) {
+                    baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                } else {
+                    baseType
+                }
+                startForeground(NOTIFICATION_ID, notification, serviceType)
             } else {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_CAMERA
+                startForeground(NOTIFICATION_ID, notification)
             }
-            val hasMic = !_config.value.micMuted && ContextCompat.checkSelfPermission(
-                this,
-                Manifest.permission.RECORD_AUDIO
-            ) == PackageManager.PERMISSION_GRANTED
-            val serviceType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && hasMic) {
-                baseType or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                baseType
-            }
-            startForeground(NOTIFICATION_ID, notification, serviceType)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        } catch (se: SecurityException) {
+            android.util.Log.e("PrismCamService", "FGS permission denied: ${se.message}")
+            _telemetry.update { it.copy(statusMessage = "FGS PERMISSION DENIED") }
+        } catch (ise: IllegalStateException) {
+            // Covers ForegroundServiceStartNotAllowedException (API 31+) on Android 15/16/17
+            android.util.Log.e("PrismCamService", "FGS start not allowed: ${ise.message}")
+            _telemetry.update { it.copy(statusMessage = "OPEN APP TO START") }
         }
     }
 

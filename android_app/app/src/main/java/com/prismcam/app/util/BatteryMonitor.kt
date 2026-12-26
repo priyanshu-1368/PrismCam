@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.callbackFlow
@@ -42,7 +43,13 @@ object BatteryMonitor {
         }
 
         val filter = IntentFilter(Intent.ACTION_BATTERY_CHANGED)
-        val initial = appContext.registerReceiver(receiver, filter)
+        // Android 14 / 15 / 16 / 17 mandatory receiver export flag
+        val initial = ContextCompat.registerReceiver(
+            appContext,
+            receiver,
+            filter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
         trySend(readState(initial))
 
         awaitClose {
