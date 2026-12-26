@@ -25,13 +25,18 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Install Android 17 (API 37) SDK & Build Tools
+      - name: Install Latest Android SDK & Build Tools
         shell: bash
         run: |
           SDK_MANAGER="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
           yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
-          "$SDK_MANAGER" "platform-tools" "platforms;android-37"
-          "$SDK_MANAGER" "build-tools;37.0.0" || "$SDK_MANAGER" "build-tools;36.1.0" || "$SDK_MANAGER" "build-tools;36.0.0"
+          "$SDK_MANAGER" --list | grep -E "platforms;android-3|build-tools;3" | head -n 40 || true
+          "$SDK_MANAGER" "platform-tools"
+          if ! "$SDK_MANAGER" "platforms;android-37.0" 2>/dev/null && ! "$SDK_MANAGER" "platforms;android-37" 2>/dev/null; then
+            echo "API 37 package not found on remote repository; installing API 36"
+            "$SDK_MANAGER" "platforms;android-36"
+          fi
+          "$SDK_MANAGER" "build-tools;37.0.0" 2>/dev/null || "$SDK_MANAGER" "build-tools;36.1.0" 2>/dev/null || "$SDK_MANAGER" "build-tools;36.0.0"
 
       - name: Set up Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
