@@ -30,7 +30,7 @@ import java.util.concurrent.ConcurrentHashMap
  * Security controls:
  * - Constant-time PIN verification against the phone-owner's 6-digit (or custom) PIN.
  * - Cryptographically-secure 32-byte session tokens (HttpOnly; SameSite=Strict cookie + Bearer).
- * - All /api/state, /api/control, and future /api/* endpoints return 401 Unauthorized without a valid token.
+ * - All /api/state, /api/control, and other /api/ endpoints return 401 Unauthorized without a valid token.
  * - Per-IP brute-force protection: 5 failed attempts locks that IP for 60s (429 Too Many Requests).
  * - Supports instant session revocation and optional 127.0.0.1 (USB/ADB localhost-only) binding.
  */
