@@ -241,7 +241,7 @@ data class StreamConfig(
     val hdrEnabled: Boolean = false,
     val port: Int = 4747,
     val mdnsEnabled: Boolean = true,
-    val webControlEnabled: Boolean = true,
+    val webControlEnabled: Boolean = false,
     val webControlPort: Int = 8080,
     val landscapeLock: Boolean = false,
     val selectedCameraId: String = "back",

@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -46,8 +45,10 @@ import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.ScreenShare
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Icon
@@ -106,6 +107,7 @@ fun SettingsScreen(
     config: StreamConfig,
     telemetry: StreamTelemetry,
     selectedCategory: SettingsCategory?,
+    hasScreenProjectionConsent: Boolean,
     onSelectCategory: (SettingsCategory?) -> Unit,
     onBack: () -> Unit,
     onSourceChanged: (StreamSource) -> Unit,
@@ -187,6 +189,7 @@ fun SettingsScreen(
                 SettingsCategory.SOURCE_CAMERA -> SourceCameraSubScreen(
                     config = config,
                     telemetry = telemetry,
+                    hasScreenProjectionConsent = hasScreenProjectionConsent,
                     onSourceChanged = onSourceChanged,
                     onUpdateConfig = onUpdateConfig
                 )
@@ -226,14 +229,19 @@ private fun SettingsCategoryMenu(
     val diagLogs by WireDiagnostics.logs.collectAsState()
     val lensName = remember(config.selectedCameraId, config.useFrontCamera, telemetry.availableLenses) {
         telemetry.availableLenses.firstOrNull { it.id == config.selectedCameraId }?.displayName
-            ?: if (config.useFrontCamera) "Front" else "Back"
+            ?: if (config.useFrontCamera) "Front" else "Back Main"
     }
+    val orientationLabel = if (config.landscapeLock) "Landscape" else "Auto"
     val formatSummary = when (config.codec) {
-        VideoCodec.MJPEG -> "MJPEG • JPEG ${config.jpegQuality}%"
-        VideoCodec.H264 -> "H.264 / AVC • ${if (config.bitrateAuto) "Auto" else "${config.bitrateMbps} Mbps"}"
-        VideoCodec.HEVC -> "HEVC • ${if (config.bitrateAuto) "Auto" else "${config.bitrateMbps} Mbps"}${if (config.hdrEnabled && telemetry.hdrSupported) " • HDR" else ""}"
+        VideoCodec.MJPEG -> "MJPEG • ${config.resolutionLabel} • ${config.targetFps} FPS • Q${config.jpegQuality}%"
+        VideoCodec.H264 -> "H.264 (AVC) • ${config.resolutionLabel} • ${config.targetFps} FPS • ${if (config.bitrateAuto) "Auto" else "${config.bitrateMbps} Mbps"}"
+        VideoCodec.HEVC -> "HEVC • ${config.resolutionLabel} • ${config.targetFps} FPS • ${if (config.bitrateAuto) "Auto" else "${config.bitrateMbps} Mbps"}${if (config.hdrEnabled && telemetry.hdrSupported) " • HDR" else ""}"
     }
-    val netSummary = "DroidCam :${config.port} • mDNS ${if (config.mdnsEnabled) "On" else "Off"} • Web ${if (config.webControlEnabled) ":${config.webControlPort}" else "Off"}"
+    val netSummary = if (config.webControlEnabled) {
+        "Port ${config.port} • Web UI :${config.webControlPort} (ON)"
+    } else {
+        "Port ${config.port} • Web Control OFF"
+    }
 
     Column(
         modifier = Modifier
@@ -248,7 +256,7 @@ private fun SettingsCategoryMenu(
             subtitle = if (config.source == StreamSource.SCREEN) {
                 "Screen Share • ${telemetry.screenWidth}x${telemetry.screenHeight}"
             } else {
-                "$lensName • ${config.resolutionLabel} • ${config.targetFps} FPS"
+                "Camera ($lensName) • $orientationLabel"
             },
             onClick = { onSelectCategory(SettingsCategory.SOURCE_CAMERA) }
         )
@@ -267,19 +275,23 @@ private fun SettingsCategoryMenu(
         SettingsCategoryRow(
             icon = Icons.Rounded.GraphicEq,
             title = SettingsCategory.AUDIO.title,
-            subtitle = if (config.micMuted) "Microphone OFF (default)" else "Microphone ON • AAC 44.1 kHz",
+            subtitle = if (config.micMuted) "Microphone OFF" else "Microphone ON • AAC 44.1 kHz",
             onClick = { onSelectCategory(SettingsCategory.AUDIO) }
         )
         SettingsCategoryRow(
             icon = Icons.Rounded.Palette,
             title = SettingsCategory.APPEARANCE.title,
-            subtitle = "${config.theme.displayName} • Reticle ${if (config.tapFocusReticleEnabled) "On" else "Off"}",
+            subtitle = "${config.theme.displayName} • Always-Visible HUD",
             onClick = { onSelectCategory(SettingsCategory.APPEARANCE) }
         )
         SettingsCategoryRow(
             icon = Icons.Rounded.BugReport,
             title = SettingsCategory.DIAGNOSTICS.title,
-            subtitle = "${diagLogs.size} wire events • Live DroidCam logs",
+            subtitle = if (diagLogs.isEmpty()) {
+                "Live DroidCam Handshake & Hardware FPS"
+            } else {
+                "${diagLogs.size} events • Live DroidCam Handshake & FPS"
+            },
             onClick = { onSelectCategory(SettingsCategory.DIAGNOSTICS) }
         )
 
@@ -354,15 +366,13 @@ private fun SettingsCategoryRow(
 private fun SourceCameraSubScreen(
     config: StreamConfig,
     telemetry: StreamTelemetry,
+    hasScreenProjectionConsent: Boolean,
     onSourceChanged: (StreamSource) -> Unit,
     onUpdateConfig: ((StreamConfig) -> StreamConfig) -> Unit
 ) {
     val palette = LocalPrismColors.current
-    val context = LocalContext.current
     val isScreen = config.source == StreamSource.SCREEN
     val supportsManualFocus = telemetry.minFocusDistance > 0f
-    var customWDraft by remember(config.activeWidth) { mutableStateOf(config.activeWidth.toString()) }
-    var customHDraft by remember(config.activeHeight) { mutableStateOf(config.activeHeight.toString()) }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
@@ -381,19 +391,71 @@ private fun SourceCameraSubScreen(
                     )
                 }
             }
-            if (isScreen) {
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = "Screen Share active (${telemetry.screenWidth}x${telemetry.screenHeight}). Switch back to Camera to edit lens & focus.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = palette.textSecondary
-                )
-            }
         }
 
-        if (!isScreen) {
+        if (isScreen) {
             BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
-                Text("Lens, Resolution & High-FPS", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text("MediaProjection Status", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
+                    CodecBadge(label = if (hasScreenProjectionConsent) "GRANTED" else "NEEDED")
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                Text(
+                    text = "Display resolution: ${telemetry.screenWidth}x${telemetry.screenHeight}. Camera-only lens, focus, mirror, and EIS options are hidden while Screen Share is active.",
+                    style = MaterialTheme.typography.bodySmall.tabular(),
+                    color = palette.textSecondary
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(palette.accent)
+                            .clickable { onSourceChanged(StreamSource.SCREEN) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(Icons.Rounded.ScreenShare, contentDescription = null, tint = palette.accentText, modifier = Modifier.size(16.dp))
+                            Text(
+                                text = if (hasScreenProjectionConsent) "Restart Capture" else "Grant Permission",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                color = palette.accentText
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(40.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF232826))
+                            .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                            .clickable { onSourceChanged(StreamSource.CAMERA) },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "Switch to Camera",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = palette.textPrimary
+                        )
+                    }
+                }
+            }
+        } else {
+            BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+                Text("Camera Lens & Orientation", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
                 if (telemetry.availableLenses.isNotEmpty()) {
                     Spacer(modifier = Modifier.height(10.dp))
                     Text("Camera Lens", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
@@ -439,91 +501,39 @@ private fun SourceCameraSubScreen(
                 }
 
                 Spacer(modifier = Modifier.height(14.dp))
-                Text("Resolution Preset", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    StreamResolution.entries.forEach { res ->
-                        SelectablePillButton(
-                            text = res.label,
-                            selected = !config.useCustomResolution && config.resolution == res,
-                            onClick = {
-                                customWDraft = res.width.toString()
-                                customHDraft = res.height.toString()
-                                onUpdateConfig { it.copy(resolution = res, useCustomResolution = false, customWidth = res.width, customHeight = res.height) }
-                            },
-                            modifier = Modifier.weight(1f),
-                            height = 36.dp
-                        )
-                    }
-                }
+                SettingsToggleRow(
+                    title = "Default Mirror",
+                    subtitle = "Horizontally mirrors the viewfinder preview",
+                    checked = config.mirrorEnabled,
+                    onCheckedChange = { v -> onUpdateConfig { it.copy(mirrorEnabled = v) } }
+                )
 
-                Spacer(modifier = Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CompactNumField(customWDraft, "W", { customWDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
-                    Text("×", style = MaterialTheme.typography.titleMedium, color = palette.textSecondary)
-                    CompactNumField(customHDraft, "H", { customHDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
-                    Box(
-                        modifier = Modifier
-                            .height(40.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(palette.accent)
-                            .clickable {
-                                val w = StreamResolution.alignTo16(customWDraft.toIntOrNull() ?: 1920, 320, 3840)
-                                val h = StreamResolution.alignTo16(customHDraft.toIntOrNull() ?: 1080, 240, 2160)
-                                customWDraft = w.toString()
-                                customHDraft = h.toString()
-                                val match = StreamResolution.fromDimensions(w, h)
-                                onUpdateConfig {
-                                    if (match != null) it.copy(resolution = match, useCustomResolution = false, customWidth = w, customHeight = h)
-                                    else it.copy(useCustomResolution = true, customWidth = w, customHeight = h)
-                                }
-                                Toast.makeText(context, "Set ${w}x${h} (aligned x16)", Toast.LENGTH_SHORT).show()
-                            }
-                            .padding(horizontal = 14.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text("Apply", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = palette.accentText)
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text("Target FPS", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
-                    Text(
-                        text = buildString {
-                            append("HW Max: ${telemetry.activeMaxFps}")
-                            if (telemetry.highSpeedMaxFps > 60) append(" (HS ${telemetry.highSpeedMaxFps})")
-                        },
-                        style = MaterialTheme.typography.bodySmall.tabular(),
-                        color = palette.accent
-                    )
-                }
-                Spacer(modifier = Modifier.height(6.dp))
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(30, 60, 120, 240).forEach { fps ->
-                        val supported = fps <= telemetry.activeMaxFps.coerceAtLeast(30)
-                        SelectablePillButton(
-                            text = "$fps",
-                            selected = config.targetFps == fps,
-                            enabled = supported,
-                            onClick = { onUpdateConfig { it.copy(targetFps = fps) } },
-                            modifier = Modifier.weight(1f),
-                            height = 36.dp
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(14.dp))
+                Spacer(modifier = Modifier.height(12.dp))
                 SettingsToggleRow(
                     title = "Landscape Orientation Lock",
                     subtitle = "Locks phone UI to landscape for desk/tripod mounting",
                     checked = config.landscapeLock,
                     onCheckedChange = { v -> onUpdateConfig { it.copy(landscapeLock = v) } }
                 )
+
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(palette.bg.copy(alpha = 0.72f))
+                        .border(1.dp, palette.border, RoundedCornerShape(12.dp))
+                        .padding(horizontal = 12.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Icon(Icons.Rounded.Info, contentDescription = null, tint = palette.accent, modifier = Modifier.size(18.dp))
+                    Text(
+                        text = "Camera2 EIS is OFF to prevent sensor crop, latency lag, and frame-rate throttling.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = palette.textSecondary
+                    )
+                }
             }
 
             BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
@@ -583,19 +593,23 @@ private fun VideoFormatSubScreen(
     onUpdateConfig: ((StreamConfig) -> StreamConfig) -> Unit
 ) {
     val palette = LocalPrismColors.current
+    val context = LocalContext.current
     val isScreen = config.source == StreamSource.SCREEN
+    var customWDraft by remember(config.activeWidth) { mutableStateOf(config.activeWidth.toString()) }
+    var customHDraft by remember(config.activeHeight) { mutableStateOf(config.activeHeight.toString()) }
 
     Column(
         modifier = Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom = 28.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
+        // 1. Dynamic Format & Encoding Controls (MJPEG / AVC / HEVC+HDR)
         BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Codec", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
+                Text("Video Format", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
                 CodecBadge(label = config.codec.shortLabel)
             }
             Spacer(modifier = Modifier.height(12.dp))
@@ -687,6 +701,109 @@ private fun VideoFormatSubScreen(
                 }
             }
         }
+
+        // 2. Resolution & Custom Width × Height + Target FPS (hardware-bounded)
+        BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("Resolution & Target FPS", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
+                CodecBadge(
+                    label = buildString {
+                        append("MAX ${telemetry.activeMaxFps}")
+                        if (telemetry.highSpeedMaxFps > 60) append(" HS")
+                    }
+                )
+            }
+            Spacer(modifier = Modifier.height(12.dp))
+            Text("Resolution Preset", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                StreamResolution.entries.forEach { res ->
+                    SelectablePillButton(
+                        text = res.label,
+                        selected = !config.useCustomResolution && config.resolution == res,
+                        onClick = {
+                            customWDraft = res.width.toString()
+                            customHDraft = res.height.toString()
+                            onUpdateConfig { it.copy(resolution = res, useCustomResolution = false, customWidth = res.width, customHeight = res.height) }
+                        },
+                        modifier = Modifier.weight(1f),
+                        height = 36.dp
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                CompactNumField(customWDraft, "W", { customWDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
+                Text("×", style = MaterialTheme.typography.titleMedium, color = palette.textSecondary)
+                CompactNumField(customHDraft, "H", { customHDraft = it.filter(Char::isDigit).take(4) }, Modifier.weight(1f))
+                Box(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(palette.accent)
+                        .clickable {
+                            val w = StreamResolution.alignTo16(customWDraft.toIntOrNull() ?: 1920, 320, 3840)
+                            val h = StreamResolution.alignTo16(customHDraft.toIntOrNull() ?: 1080, 240, 2160)
+                            customWDraft = w.toString()
+                            customHDraft = h.toString()
+                            val match = StreamResolution.fromDimensions(w, h)
+                            onUpdateConfig {
+                                if (match != null) it.copy(resolution = match, useCustomResolution = false, customWidth = w, customHeight = h)
+                                else it.copy(useCustomResolution = true, customWidth = w, customHeight = h)
+                            }
+                            Toast.makeText(context, "Set ${w}x${h} (aligned x16)", Toast.LENGTH_SHORT).show()
+                        }
+                        .padding(horizontal = 14.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("Apply", style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold), color = palette.accentText)
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Target FPS", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                Text(
+                    text = buildString {
+                        append("Regular: ${telemetry.regularMaxFps}")
+                        if (telemetry.highSpeedMaxFps > 60) append(" • HS: ${telemetry.highSpeedMaxFps}")
+                    },
+                    style = MaterialTheme.typography.bodySmall.tabular(),
+                    color = palette.accent
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf(30, 60, 120, 240).forEach { fps ->
+                    val supported = fps <= telemetry.activeMaxFps.coerceAtLeast(30)
+                    SelectablePillButton(
+                        text = "$fps",
+                        selected = config.targetFps == fps,
+                        enabled = supported,
+                        onClick = { onUpdateConfig { it.copy(targetFps = fps) } },
+                        modifier = Modifier.weight(1f),
+                        height = 36.dp
+                    )
+                }
+            }
+            if (isScreen) {
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = "Screen Share streams at your display resolution (${telemetry.screenWidth}x${telemetry.screenHeight}).",
+                    style = MaterialTheme.typography.bodySmall.tabular(),
+                    color = palette.textSecondary
+                )
+            }
+        }
     }
 }
 
@@ -763,12 +880,16 @@ private fun NetworkWebSubScreen(
         BentoCard(modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(18.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                 Text("Web Control Server", style = MaterialTheme.typography.titleMedium, color = palette.sectionAccent)
-                CodecBadge(label = if (telemetry.isWebServerRunning) "PORT ${config.webControlPort}" else "OFF")
+                CodecBadge(label = if (config.webControlEnabled && telemetry.isWebServerRunning) "PORT ${config.webControlPort}" else "OFF")
             }
             Spacer(modifier = Modifier.height(10.dp))
             SettingsToggleRow(
                 title = "Enable Offline Studio Web UI",
-                subtitle = "Separate port from DroidCam (${config.port}) — zero FPS impact",
+                subtitle = if (config.webControlEnabled) {
+                    "Separate port from DroidCam (${config.port}) — zero FPS impact"
+                } else {
+                    "OFF by default — port ${config.webControlPort} is closed with zero overhead"
+                },
                 checked = config.webControlEnabled,
                 onCheckedChange = { on -> onWebControlChanged(on, config.webControlPort) }
             )
@@ -845,8 +966,8 @@ private fun AudioSubScreen(
             }
             Spacer(modifier = Modifier.height(12.dp))
             SettingsToggleRow(
-                title = "Microphone (OFF by default)",
-                subtitle = "Streams AAC 44.1 kHz to DroidCam /v2/audio when enabled",
+                title = "Enable Microphone",
+                subtitle = "OFF by default • Streams AAC 44.1 kHz to DroidCam /v2/audio when ON",
                 checked = !config.micMuted,
                 onCheckedChange = { on -> onUpdateConfig { it.copy(micMuted = !on) } }
             )

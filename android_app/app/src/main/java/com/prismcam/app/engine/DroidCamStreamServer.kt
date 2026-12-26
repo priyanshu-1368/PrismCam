@@ -425,11 +425,13 @@ class DroidCamStreamServer(
             var lastSeq = -1L
             var idleCount = 0
 
+            var lastKeyReqMs = connectMs
             while (currentCoroutineContext().isActive && !socket.isClosed && socket.isConnected && !socket.isOutputShutdown) {
                 val pkt = withTimeoutOrNull(1_500L) { inbox.receive() }
                 if (pkt == null) {
                     idleCount++
                     onRequestKeyFrame()
+                    lastKeyReqMs = SystemClock.elapsedRealtime()
                     WireDiagnostics.log("WAIT", "$remoteIp no $label frame in 1.5s (idle=$idleCount)")
                     if (idleCount >= 6) {
                         disconnectReason = "encoder idle timeout (9s no frame)"
@@ -442,13 +444,21 @@ class DroidCamStreamServer(
                 if (lastSeq >= 0L && pkt.sequence > lastSeq + 1L && !pkt.isKeyFrame) {
                     waitingForKey = true
                     onRequestKeyFrame()
+                    lastKeyReqMs = SystemClock.elapsedRealtime()
                     lastSeq = pkt.sequence
                     continue
                 }
                 lastSeq = pkt.sequence
 
                 if (waitingForKey) {
-                    if (!pkt.isKeyFrame) continue
+                    if (!pkt.isKeyFrame) {
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - lastKeyReqMs >= 250L) {
+                            onRequestKeyFrame()
+                            lastKeyReqMs = now
+                        }
+                        continue
+                    }
                     waitingForKey = false
                 }
 

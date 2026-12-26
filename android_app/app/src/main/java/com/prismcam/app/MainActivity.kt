@@ -318,6 +318,7 @@ private fun PrismCamRoot(
                     config = config,
                     telemetry = telemetry,
                     selectedCategory = settingsCategory,
+                    hasScreenProjectionConsent = service?.hasScreenProjectionConsent() == true,
                     onSelectCategory = { settingsCategory = it },
                     onBack = {
                         if (settingsCategory != null) {
