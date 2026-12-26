@@ -196,10 +196,17 @@ class SourcePropertiesDialog(QDialog):
         if is_usb:
             self.ip_edit.setText("127.0.0.1")
         else:
-            # Enforce Wi-Fi 1080p cap
             cur_res = str(self.res_combo.currentData())
             if cur_res in ("2560x1440", "3840x2160"):
                 self.res_combo.setCurrentIndex(2)
+        # Strictly lock/disable 2K & 4K visually when on Wi-Fi
+        model = self.res_combo.model()
+        if hasattr(model, "item"):
+            for idx in range(self.res_combo.count()):
+                data = str(self.res_combo.itemData(idx))
+                item = model.item(idx)
+                if item is not None and data in ("2560x1440", "3840x2160"):
+                    item.setEnabled(is_usb)
 
     def _refresh_devices(self) -> None:
         cur_ip = self.ip_edit.text().strip()
@@ -539,10 +546,27 @@ class SettingsDialog(QDialog):
         self.res_combo = QComboBox()
         self.res_combo.addItem("720p (1280x720)", "1280x720")
         self.res_combo.addItem("1080p (1920x1080)", "1920x1080")
-        self.res_combo.addItem("1440p (2560x1440) — USB Only", "2560x1440")
-        self.res_combo.addItem("4K (3840x2160) — USB Only", "3840x2160")
-        res_idx = self.res_combo.findData(v.get("base_resolution", "1920x1080"))
+        self.res_combo.addItem("2K / 1440p (2560x1440) — USB Only", "2560x1440")
+        self.res_combo.addItem("4K / 2160p (3840x2160) — USB Only", "3840x2160")
+        sel_id = self._cfg.get("selected_source_id", "")
+        sel_mode = "wifi"
+        for s in self._cfg.get("sources", []):
+            if s.get("id") == sel_id:
+                sel_mode = str(s.get("mode", "wifi"))
+                break
+        is_usb = sel_mode == "usb"
+        cur_res = v.get("base_resolution", "1920x1080")
+        if not is_usb and cur_res in ("2560x1440", "3840x2160"):
+            cur_res = "1920x1080"
+        res_idx = self.res_combo.findData(cur_res)
         self.res_combo.setCurrentIndex(res_idx if res_idx >= 0 else 1)
+        rmodel = self.res_combo.model()
+        if hasattr(rmodel, "item"):
+            for idx in range(self.res_combo.count()):
+                data = str(self.res_combo.itemData(idx))
+                it = rmodel.item(idx)
+                if it is not None and data in ("2560x1440", "3840x2160"):
+                    it.setEnabled(is_usb)
 
         self.fps_combo = QComboBox()
         self.fps_combo.addItem("60 FPS", 60)

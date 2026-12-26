@@ -134,7 +134,8 @@ fun ViewfinderScreen(
     val haptic = LocalHapticFeedback.current
     var containerSize by remember { mutableStateOf(IntSize(1, 1)) }
     var previewViewRef by remember { mutableStateOf<PreviewView?>(null) }
-    var controlsVisible by remember { mutableStateOf(telemetry.isTestCameraActive) }
+    // ALWAYS-VISIBLE HUD while streaming (only hidden during explicit OLED blackout)
+    var controlsVisible by remember { mutableStateOf(true) }
     var evExpanded by remember { mutableStateOf(false) }
     var focusExpanded by remember { mutableStateOf(false) }
     var zoomRulerVisible by remember { mutableStateOf(false) }
@@ -151,20 +152,10 @@ fun ViewfinderScreen(
         }
     }
 
-    // Auto-hide full HUD after 3.5s
-    LaunchedEffect(controlsVisible, interactionTick, config.oledSaverEnabled) {
-        if (controlsVisible && !config.oledSaverEnabled) {
-            delay(3500L)
-            controlsVisible = false
-            evExpanded = false
-            focusExpanded = false
-        }
-    }
-
-    // Realme-style auto-collapse zoom ruler 1.5s after last pinch/drag
+    // Realme-style auto-collapse zoom ruler 1.8s after last pinch/drag (HUD itself stays permanently visible)
     LaunchedEffect(zoomRulerVisible, zoomActivityTick) {
         if (zoomRulerVisible) {
-            delay(1500L)
+            delay(1800L)
             zoomRulerVisible = false
         }
     }
@@ -234,18 +225,10 @@ fun ViewfinderScreen(
                 if (config.oledSaverEnabled) return@StableCameraPreview
                 val w = containerSize.width.coerceAtLeast(1).toFloat()
                 val h = containerSize.height.coerceAtLeast(1).toFloat()
-                if (controlsVisible) {
-                    controlsVisible = false
-                    evExpanded = false
-                    focusExpanded = false
-                } else {
-                    controlsVisible = true
-                    registerInteraction()
-                    if (config.focusMode == FocusMode.TAP_LOCK) {
-                        focusReticle = FocusReticleState(offset.x, offset.y, true, false, System.currentTimeMillis())
-                        onTapToFocus(offset.x / w, offset.y / h, false)
-                    }
-                }
+                // Native phone camera tap-to-autofocus & metering (NEVER hides HUD!)
+                focusReticle = FocusReticleState(offset.x, offset.y, true, false, System.currentTimeMillis())
+                onTapToFocus(offset.x / w, offset.y / h, false)
+                controlsVisible = true
             },
             onLongPress = { offset ->
                 if (config.oledSaverEnabled || config.focusMode == FocusMode.MANUAL) return@StableCameraPreview
@@ -353,7 +336,7 @@ fun ViewfinderScreen(
             )
         }
 
-        // True #000000 OLED blackout mode (stream continues live)
+        // True #000000 OLED blackout mode (single tap wakes preview & permanently visible controls)
         AnimatedVisibility(
             visible = config.oledSaverEnabled,
             enter = fadeIn(tween(200)),

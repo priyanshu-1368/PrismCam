@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from config_manager import (
+    apply_filters_and_transform_bgra,
     load_config,
     make_default_source,
     make_default_transform,
@@ -100,7 +101,7 @@ class PrismCamMainWindow(QMainWindow):
         super().__init__()
         self.cfg: dict[str, Any] = load_config()
         self.app_icon = load_prismcam_icon()
-        self.setWindowTitle("PrismCam Studio v3.1")
+        self.setWindowTitle("PrismCam Studio v3.3")
         self.setWindowIcon(self.app_icon)
         self.resize(1220, 760)
         self.setMinimumSize(880, 580)
@@ -275,12 +276,12 @@ class PrismCamMainWindow(QMainWindow):
         self.preview_canvas.gl_error.connect(lambda msg: self._on_worker_log("gl", msg))
         top_layout.addWidget(self.preview_canvas, 1)
 
-        # Action toolbar (SVG icons, zero emojis)
+        # Action toolbar — balanced 44px height & 30px buttons so zero bottom clipping
         self.toolbar_frame = QFrame()
         self.toolbar_frame.setObjectName("ToolbarFrame")
-        self.toolbar_frame.setFixedHeight(38)
+        self.toolbar_frame.setFixedHeight(44)
         tb = QHBoxLayout(self.toolbar_frame)
-        tb.setContentsMargins(10, 2, 10, 2)
+        tb.setContentsMargins(10, 6, 10, 6)
         tb.setSpacing(6)
 
         self.source_title_lbl = QLabel("No source selected")
@@ -314,7 +315,7 @@ class PrismCamMainWindow(QMainWindow):
         self.shot_btn.clicked.connect(self._take_screenshot)
 
         for btn in (self.props_btn, self.filters_btn, self.preview_off_btn, self.shot_btn, self.stream_btn):
-            btn.setFixedHeight(28)
+            btn.setFixedHeight(30)
 
         tb.addWidget(self.source_title_lbl)
         tb.addSpacing(6)
@@ -749,16 +750,18 @@ class PrismCamMainWindow(QMainWindow):
             self._config_dirty = False
             save_config(self.cfg)
 
-    def _on_filters_updated(self, sid: str, av_filters: list, fx_filters: list) -> None:
+    def _on_filters_updated(self, sid: str, fx_filters: list) -> None:
         src = self._get_source(sid)
         if not src:
             return
-        src["av_filters"] = av_filters
         src["effect_filters"] = fx_filters
         recompute_effective_filter_state(src)
         self._schedule_save_config()
         self.preview_canvas.set_source(src)
         self.preview_canvas.update()
+        # Trigger immediate SHM refresh with new filter state
+        if self._last_frame_bgra is not None:
+            self._force_shm_refresh = True
 
     def _open_edit_transform(self, sid: str) -> None:
         src = self._get_source(sid)
@@ -814,10 +817,19 @@ class PrismCamMainWindow(QMainWindow):
         src = self._get_source(self._selected_source_id())
         if not src:
             return
+        host, port = ("127.0.0.1", int(src.get("port", 4747))) if src.get("mode") == "usb" else parse_host_port(str(src.get("ip", "")), int(src.get("port", 4747)))
         if action == "rotate_local":
             self._handle_context_action("rot_cw", src["id"])
+            self._force_shm_refresh = True
+            if host:
+                threading.Thread(target=send_remote_control, args=(host, port, "rotate", None), daemon=True).start()
             return
-        host, port = ("127.0.0.1", int(src.get("port", 4747))) if src.get("mode") == "usb" else parse_host_port(str(src.get("ip", "")), int(src.get("port", 4747)))
+        if action == "mirror":
+            self._handle_context_action("flip_h", src["id"])
+            self._force_shm_refresh = True
+            if host:
+                threading.Thread(target=send_remote_control, args=(host, port, "mirror", None), daemon=True).start()
+            return
         if not host:
             return
         threading.Thread(
@@ -955,22 +967,25 @@ class PrismCamMainWindow(QMainWindow):
                 time.sleep(0.004)
                 continue
             seq, frame_bgra, _w, _h, _fps, _ts = slot.snapshot()
-            if frame_bgra is None or (seq == last_seq and sid == last_sid):
+            force = getattr(self, "_force_shm_refresh", False)
+            if frame_bgra is None or (not force and seq == last_seq and sid == last_sid):
                 time.sleep(0.002)
                 continue
+            self._force_shm_refresh = False
             last_seq = seq
             last_sid = sid
 
             src = self._get_source(sid)
-            tr = (src or {}).get("transform", {}) or {}
             tw, th = self._parse_base_resolution(mode=str((src or {}).get("mode", "wifi")))
             try:
+                # Fast path bypasses copy/math completely when no active filter or transform!
+                out_frame = apply_filters_and_transform_bgra(frame_bgra, src)
                 self.shm_writer.write_frame_bgra(
-                    frame_bgra,
+                    out_frame,
                     target_w=tw,
                     target_h=th,
-                    flip_h=bool(tr.get("flip_h", False)),
-                    flip_v=bool(tr.get("flip_v", False)),
+                    flip_h=False,
+                    flip_v=False,
                 )
             except Exception:
                 pass
@@ -1154,10 +1169,14 @@ class PrismCamMainWindow(QMainWindow):
         dlg.exec()
 
     def _on_settings_applied(self, new_cfg: dict[str, Any]) -> None:
+        old_fps = int(self.cfg.get("video", {}).get("target_fps", 60))
         self.cfg = new_cfg
         save_config(self.cfg)
         self._apply_theme_and_preferences()
         self._rebuild_hotkeys()
+        new_fps = int(self.cfg.get("video", {}).get("target_fps", 60))
+        if new_fps != old_fps:
+            self._on_remote_control("fps", str(new_fps))
 
     def _open_diagnostics(self) -> None:
         def stats() -> dict[str, Any]:
@@ -1187,10 +1206,10 @@ class PrismCamMainWindow(QMainWindow):
         QMessageBox.about(
             self,
             "About PrismCam Studio",
-            "<b>PrismCam Studio v3.1</b><br>"
-            "Zero-latency (&lt;100ms) GPU virtual webcam suite.<br>"
-            "Raw TCP_NODELAY H.264 • OpenGL GLSL + Auto Fallback • BGRA32 Shared Memory v2<br>"
-            "Zero OpenCV • Zero Pillow • Zero Watermarks.",
+            "<b>PrismCam Studio v3.3</b><br>"
+            "Zero-latency GPU virtual webcam suite.<br>"
+            "Live Filters (Preview + Dialog + OBS) • Raw TCP_NODELAY H.264 • BGRA32 Shared Memory v2<br>"
+            "DroidCam Client Compatible • Zero Watermarks.",
         )
 
     def _toggle_always_on_top(self, checked: bool) -> None:

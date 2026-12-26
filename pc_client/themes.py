@@ -309,17 +309,24 @@ def build_stylesheet(theme_name: str) -> str:
             border-color: {t["accent"]};
             color: #FFFFFF;
         }}
-        QPushButton#FlatToolbarBtn {{
+        QPushButton#ToolbarButton {{
             background: transparent;
             border: 1px solid transparent;
-            border-radius: 5px;
-            padding: 4px 10px;
+            border-radius: 6px;
+            padding: 2px 10px;
+            min-height: 0px;
+            min-width: 0px;
             font-weight: 500;
             color: {t["text"]};
         }}
-        QPushButton#FlatToolbarBtn:hover {{
+        QPushButton#ToolbarButton:hover {{
             background-color: {t["hover"]};
             border-color: {t["border"]};
+        }}
+        QPushButton#ToolbarButton:checked {{
+            background-color: {t["hover"]};
+            border-color: {t["accent"]};
+            color: {t["accent"]};
         }}
         QPushButton#AccentButton {{
             background-color: {t["accent"]};
@@ -327,7 +334,9 @@ def build_stylesheet(theme_name: str) -> str:
             color: {t["accent_text"]};
             font-weight: 700;
             border-radius: 6px;
-            min-height: 22px;
+            padding: 2px 14px;
+            min-height: 0px;
+            min-width: 0px;
         }}
         QPushButton#AccentButton:hover {{
             background-color: {t["accent_hover"]};
@@ -352,7 +361,9 @@ def build_stylesheet(theme_name: str) -> str:
             color: #FFFFFF;
             font-weight: 700;
             border-radius: 6px;
-            min-height: 22px;
+            padding: 2px 14px;
+            min-height: 0px;
+            min-width: 0px;
         }}
         QPushButton#StopButton:hover {{
             background-color: {t["danger_hover"]};
@@ -394,14 +405,22 @@ def build_stylesheet(theme_name: str) -> str:
             background-color: {t["panel"]};
             border: none;
             outline: none;
+            padding: 3px;
         }}
         QListWidget::item {{
             padding: 0px;
-            margin: 1px 0px;
+            margin: 1px 2px;
+            border-radius: 6px;
+            border: none;
+        }}
+        QListWidget::item:hover {{
+            background-color: {t["hover"]};
         }}
         QListWidget::item:selected {{
             background-color: {t["hover"]};
-            border: 1px solid {t["accent"]};
+            border: none;
+            border-left: 3px solid {t["accent"]};
+            border-radius: 6px;
         }}
         QSlider::groove:horizontal {{
             height: 4px;

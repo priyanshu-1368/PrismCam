@@ -337,12 +337,32 @@ class PrismCamService : LifecycleService() {
             "wb" -> {
                 val preset = when (value?.lowercase()) {
                     "daylight" -> WhiteBalancePreset.DAYLIGHT
-                    "warm", "tungsten" -> WhiteBalancePreset.WARM
-                    "cool", "fluorescent", "cloudy" -> WhiteBalancePreset.COOL
+                    "cloudy" -> WhiteBalancePreset.CLOUDY
+                    "tungsten", "warm" -> WhiteBalancePreset.TUNGSTEN
+                    "fluorescent", "cool" -> WhiteBalancePreset.FLUORESCENT
                     else -> WhiteBalancePreset.AUTO
                 }
                 lifecycleScope.launch(Dispatchers.Main) {
                     updateConfig { it.copy(whiteBalance = preset) }
+                }
+                true
+            }
+            "fps" -> {
+                val f = value?.toIntOrNull()?.let {
+                    when {
+                        it >= 50 -> 60
+                        it >= 28 -> 30
+                        else -> 24
+                    }
+                } ?: return false
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(targetFps = f) }
+                }
+                true
+            }
+            "rotate" -> {
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(landscapeLock = !it.landscapeLock) }
                 }
                 true
             }
@@ -382,7 +402,8 @@ class PrismCamService : LifecycleService() {
             mirror = cfg.mirrorEnabled,
             oled = cfg.oledSaverEnabled,
             wb = cfg.whiteBalance.label,
-            focusMode = cfg.focusMode.label
+            focusMode = cfg.focusMode.label,
+            maxZoom = tel.maxZoomRatio
         )
     }
 
@@ -566,7 +587,7 @@ class PrismCamService : LifecycleService() {
         val path = if (cfg.codec.wireName == "H264") "/h264" else "/video"
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
-            .setContentTitle("PrismCam v3.1 • Live (${cfg.codec.wireName})")
+            .setContentTitle("PrismCam v3.3 • Live (${cfg.codec.wireName})")
             .setContentText("http://$ip:${cfg.port}$path")
             .setColor(cfg.theme.accentHex.toInt())
             .setOngoing(true)

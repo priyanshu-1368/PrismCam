@@ -261,8 +261,13 @@ class CameraStreamEngine(
             if (currentConfig.focusMode == FocusMode.MANUAL) return@runOnMain
             try {
                 Camera2CameraControl.from(camera.cameraControl).clearCaptureRequestOptions()
-                val factory = SurfaceOrientedMeteringPointFactory(1f, 1f)
-                val point = factory.createPoint(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f))
+                val factory = currentPreviewView?.meteringPointFactory ?: SurfaceOrientedMeteringPointFactory(1f, 1f)
+                val point = if (currentPreviewView != null) {
+                    val pv = currentPreviewView!!
+                    factory.createPoint(normX.coerceIn(0f, 1f) * pv.width, normY.coerceIn(0f, 1f) * pv.height)
+                } else {
+                    factory.createPoint(normX.coerceIn(0f, 1f), normY.coerceIn(0f, 1f))
+                }
                 val flags = FocusMeteringAction.FLAG_AF or FocusMeteringAction.FLAG_AE
                 val builder = FocusMeteringAction.Builder(point, flags)
                 if (lockAeAf || currentConfig.focusLocked) {
@@ -548,12 +553,20 @@ class CameraStreamEngine(
         when (builder) {
             is Preview.Builder -> {
                 val ext = Camera2Interop.Extender(builder)
+                ext.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                ext.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                ext.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                ext.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
                 if (applyAwb) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, config.whiteBalance.awbMode)
                 ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, config.exposureLocked)
                 if (fpsRange != null) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
             }
             is ImageAnalysis.Builder -> {
                 val ext = Camera2Interop.Extender(builder)
+                ext.setCaptureRequestOption(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                ext.setCaptureRequestOption(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
+                ext.setCaptureRequestOption(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+                ext.setCaptureRequestOption(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
                 if (applyAwb) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AWB_MODE, config.whiteBalance.awbMode)
                 ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_LOCK, config.exposureLocked)
                 if (fpsRange != null) ext.setCaptureRequestOption(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
@@ -576,7 +589,14 @@ class CameraStreamEngine(
     private fun chooseBestFpsRange(provider: ProcessCameraProvider, selector: CameraSelector, desiredFps: Int): Range<Int>? {
         return try {
             val info = selector.filter(provider.availableCameraInfos).firstOrNull() ?: return null
-            val ranges = Camera2CameraInfo.from(info).getCameraCharacteristic(
+            val c2Info = Camera2CameraInfo.from(info)
+            val streamMap = c2Info.getCameraCharacteristic(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            val targetSize = currentConfig.resolution.toLandscapeSize()
+            val minDurNs = streamMap?.getOutputMinFrameDuration(ImageFormat.PRIVATE, targetSize) ?: 0L
+            if (minDurNs > 0L) {
+                Log.i(TAG, "Output minFrameDuration for ${targetSize.width}x${targetSize.height}: ${minDurNs / 1_000_000.0} ms (~${(1_000_000_000.0 / minDurNs).toInt()} max FPS)")
+            }
+            val ranges = c2Info.getCameraCharacteristic(
                 CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES
             ) ?: return null
             Log.i(TAG, "AE FPS ranges: ${ranges.joinToString()} (wanted $desiredFps)")

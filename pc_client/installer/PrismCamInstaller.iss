@@ -1,9 +1,10 @@
-; PrismCam Studio v3.1 — Production Windows Installer (Inno Setup 6)
+; PrismCam Studio v3.3 — Production Windows Installer (Inno Setup 6)
 ; Zero portable mode. Silent DirectShow driver registration (x64 + x86).
+; NTFS rename + MoveFileExW delay-delete prevents Error Code 5 on locked DLL upgrades.
 ; Nuclear zero-leftover uninstaller (passes Windows Uninstall & Revo Advanced Scan).
 
 #define MyAppName "PrismCam"
-#define MyAppVersion "3.1"
+#define MyAppVersion "3.3"
 #define MyAppPublisher "PrismCam"
 #define MyAppExeName "PrismCam-Client.exe"
 #define DriverClsid "{7B4D9C2E-3E8A-4F61-9A2D-5C8E1B4F7A90}"
@@ -44,9 +45,9 @@ Source: "..\..\dist\PrismCam-Client\*"; DestDir: "{app}"; Flags: ignoreversion r
 Source: "..\assets\*"; DestDir: "{app}\assets"; Flags: ignoreversion recursesubdirs createallsubdirs
 ; Bundled Google Platform Tools ADB for wired USB 4K60
 Source: "..\adb_bin\*"; DestDir: "{app}\adb_bin"; Flags: ignoreversion recursesubdirs createallsubdirs
-; DirectShow Virtual Camera Drivers (registered silently below — NO .bat files shipped)
-Source: "..\..\build_driver_x64\Release\PrismCamDriver_x64.dll"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
-Source: "..\..\build_driver_x86\Release\PrismCamDriver_x86.dll"; DestDir: "{app}"; Flags: ignoreversion uninsrestartdelete
+; DirectShow Virtual Camera Drivers (restartreplace + NTFS rename swap prevents Error Code 5)
+Source: "..\..\build_driver_x64\Release\PrismCamDriver_x64.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
+Source: "..\..\build_driver_x86\Release\PrismCamDriver_x86.dll"; DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\assets\prismcam_icon.ico"
@@ -78,18 +79,17 @@ Type: filesandordirs; Name: "{group}"
 Type: files; Name: "{autodesktop}\PrismCam.lnk"
 
 [Code]
+const
+  MOVEFILE_DELAY_UNTIL_REBOOT = $00000004;
+
+function MoveFileExW(lpExistingFileName: String; lpNewFileName: Integer; dwFlags: DWORD): BOOL;
+  external 'MoveFileExW@kernel32.dll stdcall';
+
 procedure KillProcessByName(ExeName: String);
 var
   ResultCode: Integer;
 begin
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/F /T /IM "' + ExeName + '"', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
-end;
-
-function PrepareToInstall(var NeedsRestart: Boolean): String;
-begin
-  KillProcessByName('PrismCam-Client.exe');
-  KillProcessByName('adb.exe');
-  Result := '';
 end;
 
 function IsDllLocked(DllPath: String): Boolean;
@@ -104,6 +104,27 @@ begin
   except
     Result := True;
   end;
+end;
+
+procedure RetireLockedDll(DllPath: String);
+var
+  BackupPath: String;
+begin
+  if not FileExists(DllPath) then Exit;
+  if not IsDllLocked(DllPath) then Exit;
+  // NTFS allows renaming an in-use DLL so fresh DLL writes cleanly with ZERO Error Code 5!
+  BackupPath := DllPath + '.old.' + IntToStr(Random(999999)) + '.tmp';
+  if RenameFile(DllPath, BackupPath) then
+    MoveFileExW(BackupPath, 0, MOVEFILE_DELAY_UNTIL_REBOOT);
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+begin
+  KillProcessByName('PrismCam-Client.exe');
+  KillProcessByName('adb.exe');
+  RetireLockedDll(ExpandConstant('{app}\PrismCamDriver_x64.dll'));
+  RetireLockedDll(ExpandConstant('{app}\PrismCamDriver_x86.dll'));
+  Result := '';
 end;
 
 function InitializeUninstall(): Boolean;

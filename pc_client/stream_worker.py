@@ -194,9 +194,11 @@ def _qimage_to_bgra(img: QImage) -> Optional[np.ndarray]:
     return arr[:, : w * 4].reshape((h, w, 4)).copy()
 
 
-def _create_low_latency_h264_codec() -> Any:
+def _create_low_latency_h264_codec(allow_hw: bool = False) -> Any:
     ctx = None
-    if sys.platform == "win32":
+    # Note: Plain software SLICE decode avoids slow D3D11VA GPU->RAM readback stalls on Intel/AMD/NVIDIA
+    # unless explicitly enabled per source.
+    if allow_hw and sys.platform == "win32":
         try:
             from av.codec.hwaccel import HWAccel
 
@@ -302,7 +304,7 @@ class MjpegStreamWorker(QThread):
         try:
             sock, leftover, _ctype = _open_raw_tcp_http_stream(host, port, "/h264", self._bind_ip)
             self._set_active_sock(sock)
-            codec_ctx = _create_low_latency_h264_codec()
+            codec_ctx = _create_low_latency_h264_codec(allow_hw=bool(self.get_config_copy().get("hw_accel", False)))
 
             def feed_bytes(data: bytes) -> None:
                 nonlocal decoded_any, connected_emitted, last_valid_t, win_start, win_frames, current_fps, last_meta_t

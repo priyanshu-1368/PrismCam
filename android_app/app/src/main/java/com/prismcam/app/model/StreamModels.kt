@@ -116,10 +116,10 @@ enum class StreamResolution(
     val usbOnly: Boolean,
     val h264BitrateBps: Int
 ) {
-    HD_720("720p", 1280, 720, 88, false, 6_000_000),
-    FHD_1080("1080p", 1920, 1080, 88, false, 12_000_000),
-    QHD_1440("1440p", 2560, 1440, 88, true, 20_000_000),
-    UHD_4K("4K", 3840, 2160, 88, true, 28_000_000);
+    HD_720("720p", 1280, 720, 88, false, 8_000_000),
+    FHD_1080("1080p", 1920, 1080, 88, false, 15_000_000),
+    QHD_1440("1440p", 2560, 1440, 88, true, 24_000_000),
+    UHD_4K("4K", 3840, 2160, 88, true, 32_000_000);
 
     fun toLandscapeSize(): Size = Size(width, height)
 }
@@ -144,8 +144,11 @@ enum class FocusMode(val label: String) {
 
 enum class WhiteBalancePreset(val label: String, val awbMode: Int) {
     AUTO("Auto", CaptureRequest.CONTROL_AWB_MODE_AUTO),
-    WARM("Warm", CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT),
     DAYLIGHT("Daylight", CaptureRequest.CONTROL_AWB_MODE_DAYLIGHT),
+    CLOUDY("Cloudy", CaptureRequest.CONTROL_AWB_MODE_CLOUDY_DAYLIGHT),
+    TUNGSTEN("Tungsten", CaptureRequest.CONTROL_AWB_MODE_INCANDESCENT),
+    FLUORESCENT("Fluorescent", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT),
+    WARM("Warm", CaptureRequest.CONTROL_AWB_MODE_WARM_FLUORESCENT),
     COOL("Cool", CaptureRequest.CONTROL_AWB_MODE_FLUORESCENT)
 }
 

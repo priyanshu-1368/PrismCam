@@ -194,12 +194,22 @@ class PrismCamControlsDock(QDockWidget):
         self.model_lbl.setText(model)
         if bat is not None:
             self.bat_lbl.setText(f"{int(bat)}%")
+        if "maxZoom" in meta:
+            max_z = max(1.0, float(meta["maxZoom"]))
+            self.zoom_slider.setMaximum(int(round(max_z * 100)))
         if "zoom" in meta and not self.zoom_slider.isSliderDown() and not self._zoom_timer.isActive():
             z = float(meta["zoom"])
             self.zoom_slider.blockSignals(True)
             self.zoom_slider.setValue(int(round(z * 100)))
             self.zoom_slider.blockSignals(False)
             self.zoom_lbl.setText(f"{z:.2f}x")
+        if "wb" in meta:
+            wb_val = str(meta["wb"]).capitalize()
+            idx = self.wb_combo.findText(wb_val, Qt.MatchFixedString)
+            if idx >= 0:
+                self.wb_combo.blockSignals(True)
+                self.wb_combo.setCurrentIndex(idx)
+                self.wb_combo.blockSignals(False)
         if "ev" in meta:
             ev = float(meta["ev"])
             self.ev_slider.blockSignals(True)

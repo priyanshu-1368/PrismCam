@@ -36,9 +36,10 @@ from PySide6.QtOpenGL import (
 from PySide6.QtOpenGLWidgets import QOpenGLWidget
 from PySide6.QtWidgets import QMenu, QSizePolicy, QWidget
 
-from config_manager import recompute_effective_filter_state
+from config_manager import apply_filters_and_transform_bgra, recompute_effective_filter_state
 
-VERT_SHADER = """#version 120
+# Universal GLSL (works across OpenGL 2.1 Compatibility, Mesa, Intel, AMD, NVIDIA, and ANGLE)
+VERT_SHADER = """
 attribute vec2 aPos;
 attribute vec2 aTex;
 varying vec2 vTex;
@@ -48,7 +49,7 @@ void main() {
 }
 """
 
-FRAG_SHADER = """#version 120
+FRAG_SHADER = """
 uniform sampler2D uTex;
 uniform vec2 uTexelSize;
 uniform vec2 uFlip;          // (flipH ? -1 : 1, flipV ? -1 : 1)
@@ -481,8 +482,10 @@ class GpuPreviewCanvas(QOpenGLWidget):
                     pass
 
         if not gl_rendered:
-            frame = np.ascontiguousarray(self._frame_bgra)
-            qimg = QImage(frame.data, self._frame_w, self._frame_h, self._frame_w * 4, QImage.Format_ARGB32)
+            # Bulletproof fallback: ALWAYS apply active filters & transforms so preview NEVER silently ignores filters!
+            filtered = apply_filters_and_transform_bgra(self._frame_bgra, self._source)
+            fh, fw = filtered.shape[:2]
+            qimg = QImage(filtered.data, fw, fh, fw * 4, QImage.Format_ARGB32)
             scaled = qimg.scaled(stage.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation)
             px = stage.x() + (stage.width() - scaled.width()) // 2
             py = stage.y() + (stage.height() - scaled.height()) // 2

@@ -101,6 +101,7 @@ class MjpegHttpServer(
     private val statusOled = AtomicReference(false)
     private val statusWb = AtomicReference("Auto")
     private val statusFocusMode = AtomicReference("Auto")
+    private val statusMaxZoom = AtomicReference(4.0f)
     private val deviceModelName: String =
         "${Build.MANUFACTURER.replaceFirstChar { it.uppercase() }} ${Build.MODEL}".replace("\"", "")
 
@@ -126,7 +127,8 @@ class MjpegHttpServer(
         mirror: Boolean = false,
         oled: Boolean = false,
         wb: String = "Auto",
-        focusMode: String = "Auto"
+        focusMode: String = "Auto",
+        maxZoom: Float = 4.0f
     ) {
         statusCodec.set(codec)
         statusWidth.set(width)
@@ -143,6 +145,7 @@ class MjpegHttpServer(
         statusOled.set(oled)
         statusWb.set(wb)
         statusFocusMode.set(focusMode)
+        statusMaxZoom.set(maxZoom)
     }
 
     fun start() {
@@ -252,12 +255,16 @@ class MjpegHttpServer(
             val query = if (fullTarget.contains("?")) fullTarget.substringAfter("?") else ""
             val output = BufferedOutputStream(socket.getOutputStream(), 64 * 1024)
 
-            when (path) {
-                "/h264" -> streamH264(socket, output, remoteIp)
-                "/video", "/stream", "/mjpeg" -> streamMjpeg(socket, output, remoteIp)
-                "/snapshot", "/shot.jpg" -> serveSnapshot(output)
-                "/status" -> serveStatusJson(output)
-                "/control" -> serveControl(output, query)
+            when {
+                path == "/h264" -> streamH264(socket, output, remoteIp, droidCamFramed = false)
+                path.startsWith("/v5/video/avc") -> streamH264(socket, output, remoteIp, droidCamFramed = true)
+                path == "/video" || path == "/stream" || path == "/mjpeg" || path.startsWith("/v5/video/jpg") -> streamMjpeg(socket, output, remoteIp)
+                path == "/snapshot" || path == "/shot.jpg" -> serveSnapshot(output)
+                path == "/status" -> serveStatusJson(output)
+                path == "/battery" -> servePlainText(output, statusBattery.get().toString())
+                path == "/ping" -> servePlainText(output, "pong")
+                path == "/v1/tally" -> servePlainText(output, "{\"ok\":true}", "application/json; charset=utf-8")
+                path == "/control" -> serveControl(output, query)
                 else -> serveDashboardHtml(output)
             }
         } catch (_: Exception) {
@@ -302,7 +309,22 @@ class MjpegHttpServer(
         output.flush()
     }
 
-    private suspend fun streamH264(socket: Socket, output: BufferedOutputStream, remoteIp: String) {
+    private fun servePlainText(output: BufferedOutputStream, text: String, contentType: String = "text/plain; charset=utf-8") {
+        val body = text.toByteArray(StandardCharsets.UTF_8)
+        val header = buildString {
+            append("HTTP/1.1 200 OK\r\n")
+            append("Access-Control-Allow-Origin: *\r\n")
+            append("Cache-Control: no-store\r\n")
+            append("Content-Type: $contentType\r\n")
+            append("Content-Length: ${body.size}\r\n")
+            append("Connection: close\r\n\r\n")
+        }.toByteArray(StandardCharsets.US_ASCII)
+        output.write(header)
+        output.write(body)
+        output.flush()
+    }
+
+    private suspend fun streamH264(socket: Socket, output: BufferedOutputStream, remoteIp: String, droidCamFramed: Boolean = false) {
         socket.tcpNoDelay = true
         socket.keepAlive = true
         socket.sendBufferSize = 64 * 1024
@@ -314,6 +336,8 @@ class MjpegHttpServer(
         val feeder = CoroutineScope(currentCoroutineContext()).launch(start = CoroutineStart.UNDISPATCHED) {
             h264Flow.collect { inbox.trySend(it) }
         }
+        // Reusable 12-byte big-endian framing header for DroidCam /v5/video/avc (ZERO per-frame ByteBuffer GC churn!)
+        val frameHdr = ByteArray(12)
         notifyClientCountChanged()
         onH264ClientJoined?.invoke()
 
@@ -366,6 +390,23 @@ class MjpegHttpServer(
                 }
 
                 try {
+                    if (droidCamFramed) {
+                        val tsUs = pkt.timestampMs * 1000L
+                        val len = pkt.bytes.size
+                        frameHdr[0] = ((tsUs ushr 56) and 0xFF).toByte()
+                        frameHdr[1] = ((tsUs ushr 48) and 0xFF).toByte()
+                        frameHdr[2] = ((tsUs ushr 40) and 0xFF).toByte()
+                        frameHdr[3] = ((tsUs ushr 32) and 0xFF).toByte()
+                        frameHdr[4] = ((tsUs ushr 24) and 0xFF).toByte()
+                        frameHdr[5] = ((tsUs ushr 16) and 0xFF).toByte()
+                        frameHdr[6] = ((tsUs ushr 8) and 0xFF).toByte()
+                        frameHdr[7] = (tsUs and 0xFF).toByte()
+                        frameHdr[8] = ((len ushr 24) and 0xFF).toByte()
+                        frameHdr[9] = ((len ushr 16) and 0xFF).toByte()
+                        frameHdr[10] = ((len ushr 8) and 0xFF).toByte()
+                        frameHdr[11] = (len and 0xFF).toByte()
+                        output.write(frameHdr)
+                    }
                     output.write(pkt.bytes)
                     output.flush()
                 } catch (_: SocketException) {
@@ -542,7 +583,7 @@ class MjpegHttpServer(
             else -> "720p"
         }
         val json = """
-            {"app":"PrismCam","version":"3.1","port":$port,"deviceModel":"$deviceModelName","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size},"zoom":${statusZoom.get()},"ev":${statusEv.get()},"flash":${statusFlash.get()},"mirror":${statusMirror.get()},"oled":${statusOled.get()},"wb":"${statusWb.get()}","focusMode":"${statusFocusMode.get()}"}
+            {"app":"PrismCam","version":"3.3","port":$port,"deviceModel":"$deviceModelName","active":${statusStreaming.get()},"codec":"${statusCodec.get()}","width":$w,"height":$h,"resolution":"$resLabel","fps":${m.servedFps},"targetFps":${statusTargetFps.get()},"mode":"${statusMode.get()}","battery":${statusBattery.get()},"mic":${statusMicActive.get()},"bitrateMbps":${m.bitrateMbps},"latencyMs":${m.latencyMs},"clients":${h264Sockets.size + mjpegSockets.size},"zoom":${statusZoom.get()},"maxZoom":${statusMaxZoom.get()},"ev":${statusEv.get()},"flash":${statusFlash.get()},"mirror":${statusMirror.get()},"oled":${statusOled.get()},"wb":"${statusWb.get()}","focusMode":"${statusFocusMode.get()}"}
         """.trimIndent().toByteArray(StandardCharsets.UTF_8)
 
         val header = buildString {
