@@ -1,0 +1,293 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PrismCam Studio v4.3 — Web Control</title>
+  <link rel="icon" type="image/png" href="favicon.png" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <!-- Offline PIN Authentication Gate (shown until authenticated) -->
+  <section class="auth-gate" id="auth-gate">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <img class="auth-icon" src="favicon.png" alt="PrismCam" />
+        <div>
+          <div class="brand-title">PrismCam Studio <span class="ver-tag">v4.3</span></div>
+          <div class="brand-sub">Owner-only protected remote control</div>
+        </div>
+      </div>
+      <div class="auth-desc">Enter the Access PIN shown in <strong>Settings → Network &amp; Web Control</strong> on your phone.</div>
+      <form id="auth-form" autocomplete="off">
+        <input
+          type="password"
+          id="pin-input"
+          class="pin-input tnum"
+          placeholder="Enter Access PIN"
+          inputmode="numeric"
+          maxlength="16"
+          required
+          autofocus
+        />
+        <div class="auth-error" id="auth-error" hidden></div>
+        <button type="submit" class="primary-btn full-width" id="btn-unlock">
+          <span class="svg-icon icon-accent-text" style="--ic: url('icons/lock_open.svg')"></span>
+          Unlock Studio
+        </button>
+      </form>
+      <div class="auth-hint">5 failed attempts blocks an IP for 60 seconds.</div>
+    </div>
+  </section>
+
+  <!-- Top Studio Header & Telemetry Bar -->
+  <header class="studio-header" id="studio-header" hidden>
+    <div class="brand-group">
+      <img class="brand-icon" src="favicon.png" alt="PrismCam" />
+      <div class="brand-text">
+        <div class="brand-title">PrismCam Studio <span class="ver-tag">v4.3</span></div>
+        <div class="brand-sub" id="device-model">Connecting to phone...</div>
+      </div>
+    </div>
+
+    <div class="telemetry-strip">
+      <div class="status-pill" id="status-pill">
+        <span class="status-dot" id="status-dot"></span>
+        <span id="status-text">WAITING</span>
+      </div>
+      <div class="meta-pill tnum" id="meta-stream">1080p • 0 FPS • 0.0 Mbps • AVC</div>
+      <div class="battery-pill tnum" id="battery-pill">
+        <span class="svg-icon icon-accent" style="--ic: url('icons/battery_std.svg')"></span>
+        <span id="battery-text">--%</span>
+      </div>
+    </div>
+
+    <div class="header-actions">
+      <label class="theme-wrap" for="theme-select">
+        <span class="svg-icon" style="--ic: url('icons/color_lens.svg')"></span>
+        <select id="theme-select" title="Theme"></select>
+      </label>
+      <button class="icon-btn" id="btn-refresh" title="Refresh State">
+        <span class="svg-icon" style="--ic: url('icons/refresh.svg')"></span>
+      </button>
+      <button class="icon-btn" id="btn-logout" title="Lock & Sign Out">
+        <span class="svg-icon" style="--ic: url('icons/lock.svg')"></span>
+      </button>
+    </div>
+  </header>
+
+  <!-- Main 2-Column Studio Dock Workspace -->
+  <main class="studio-grid" id="studio-grid" hidden>
+    <!-- Left Dock: PrismCam Controls (matches pc_client/controls_dock.py) -->
+    <section class="dock-card" id="controls-dock">
+      <div class="dock-header">
+        <span class="svg-icon icon-accent" style="--ic: url('icons/tune.svg')"></span>
+        <span class="dock-title">PrismCam Controls</span>
+        <span class="dock-badge" id="camera-lock-badge" hidden>Screen Share Active</span>
+      </div>
+
+      <div class="dock-body" id="camera-controls-body">
+        <div class="action-grid">
+          <button class="action-btn" id="btn-flip" data-action="flip">
+            <span class="svg-icon" style="--ic: url('icons/flip_camera_android.svg')"></span>
+            <span>Flip Camera</span>
+          </button>
+          <button class="action-btn" id="btn-mirror" data-action="mirror">
+            <span class="svg-icon" style="--ic: url('icons/flip.svg')"></span>
+            <span>Mirror</span>
+          </button>
+          <button class="action-btn" id="btn-rotate" data-action="rotate">
+            <span class="svg-icon" style="--ic: url('icons/rotate_right.svg')"></span>
+            <span>Rotate 90°</span>
+          </button>
+          <button class="action-btn" id="btn-flash" data-action="flash">
+            <span class="svg-icon" style="--ic: url('icons/flash_on.svg')"></span>
+            <span>Flash / Torch</span>
+          </button>
+          <button class="action-btn" id="btn-af" data-action="af">
+            <span class="svg-icon" style="--ic: url('icons/center_focus_strong.svg')"></span>
+            <span>Auto Focus</span>
+          </button>
+          <button class="action-btn" id="btn-oled" data-action="oled">
+            <span class="svg-icon" style="--ic: url('icons/brightness_low.svg')"></span>
+            <span>OLED Off</span>
+          </button>
+        </div>
+
+        <div class="control-block">
+          <div class="control-row">
+            <label for="lens-select">Camera Lens</label>
+            <span class="hint-text" id="lens-meta">--</span>
+          </div>
+          <select id="lens-select"></select>
+        </div>
+
+        <div class="control-block">
+          <div class="control-row">
+            <label for="zoom-slider">Zoom</label>
+            <span class="value-badge tnum" id="zoom-val">1.00x</span>
+          </div>
+          <input type="range" id="zoom-slider" min="100" max="400" value="100" />
+          <div class="chip-row" id="zoom-presets"></div>
+        </div>
+
+        <div class="control-block">
+          <div class="control-row">
+            <label for="ev-slider">Exposure (EV)</label>
+            <span class="value-badge tnum" id="ev-val">0.0 EV</span>
+          </div>
+          <input type="range" id="ev-slider" min="-20" max="20" value="0" />
+        </div>
+
+        <div class="control-block" id="mf-block">
+          <div class="control-row">
+            <label for="mf-slider">Manual Focus</label>
+            <span class="value-badge tnum" id="mf-val">Auto</span>
+          </div>
+          <input type="range" id="mf-slider" min="0" max="100" value="25" />
+          <div class="inline-note" id="mf-note" hidden>Fixed-focus lens detected</div>
+        </div>
+
+        <div class="control-block">
+          <div class="control-row">
+            <label for="wb-select">White Balance (WB)</label>
+          </div>
+          <select id="wb-select">
+            <option value="auto">Auto</option>
+            <option value="daylight">Daylight</option>
+            <option value="cloudy">Cloudy</option>
+            <option value="tungsten">Tungsten</option>
+            <option value="fluorescent">Fluorescent</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Audio row stays usable in both Camera and Screen Share modes -->
+      <div class="dock-footer-row">
+        <div class="mic-label">
+          <span class="svg-icon" id="mic-icon" style="--ic: url('icons/volume_off.svg')"></span>
+          <span id="mic-status">Microphone Muted (Default OFF)</span>
+        </div>
+        <button class="secondary-btn" id="btn-mic" data-action="mic">Unmute Mic</button>
+      </div>
+    </section>
+
+    <!-- Right Dock: Stream & Codec Studio Panel -->
+    <section class="dock-card" id="stream-dock">
+      <div class="dock-header">
+        <span class="svg-icon icon-accent" style="--ic: url('icons/videocam.svg')"></span>
+        <span class="dock-title">Stream &amp; Codec Studio</span>
+        <span class="dock-badge accent" id="active-codec-badge">AVC</span>
+      </div>
+
+      <div class="dock-body">
+        <!-- Stream Source Switcher -->
+        <div class="group-box">
+          <div class="group-title">Stream Source</div>
+          <div class="segmented" id="source-seg">
+            <button class="seg-btn active" data-source="camera">
+              <span class="svg-icon" style="--ic: url('icons/videocam.svg')"></span>
+              Camera
+            </button>
+            <button class="seg-btn" data-source="screen">
+              <span class="svg-icon" style="--ic: url('icons/tv.svg')"></span>
+              Screen Share
+            </button>
+          </div>
+          <div class="inline-note" id="screen-note" hidden>
+            Screen Share requires one-time Android consent on your phone screen if not already active.
+          </div>
+        </div>
+
+        <!-- Video Format (Dynamic Codec Reactivity) -->
+        <div class="group-box">
+          <div class="group-title">Video Format &amp; Encoding</div>
+          <div class="segmented" id="codec-seg">
+            <button class="seg-btn active" data-codec="avc">H.264 / AVC</button>
+            <button class="seg-btn" data-codec="hevc">HEVC / H.265</button>
+            <button class="seg-btn" data-codec="jpg">MJPEG</button>
+          </div>
+
+          <!-- MJPEG ONLY: JPEG Quality -->
+          <div class="dynamic-panel" id="panel-jpeg" hidden>
+            <div class="control-row">
+              <label for="jpeg-slider">JPEG Quality</label>
+              <span class="value-badge tnum" id="jpeg-val">85%</span>
+            </div>
+            <input type="range" id="jpeg-slider" min="50" max="100" value="85" />
+          </div>
+
+          <!-- AVC & HEVC: Bitrate Control -->
+          <div class="dynamic-panel" id="panel-bitrate">
+            <div class="control-row">
+              <label for="bitrate-slider">Bitrate</label>
+              <span class="value-badge tnum" id="bitrate-val">28 Mbps</span>
+            </div>
+            <div class="chip-row" id="bitrate-presets">
+              <button class="chip-btn" data-br="auto">Auto</button>
+              <button class="chip-btn" data-br="8">8M</button>
+              <button class="chip-btn" data-br="16">16M</button>
+              <button class="chip-btn active" data-br="28">28M</button>
+              <button class="chip-btn" data-br="45">45M</button>
+              <button class="chip-btn" data-br="60">60M</button>
+            </div>
+            <input type="range" id="bitrate-slider" min="2" max="60" value="28" />
+          </div>
+
+          <!-- HEVC ONLY: HLG10 HDR Toggle -->
+          <div class="dynamic-panel" id="panel-hdr" hidden>
+            <label class="toggle-row" for="hdr-toggle">
+              <span>HLG10 10-bit HDR (Android 13+)</span>
+              <input type="checkbox" id="hdr-toggle" />
+            </label>
+            <div class="inline-note" id="hdr-note">Checking hardware support...</div>
+          </div>
+        </div>
+
+        <!-- Camera Resolution & High-FPS Targets (hidden when Screen Share active) -->
+        <div class="group-box" id="res-fps-group">
+          <div class="group-title">Resolution &amp; High-FPS</div>
+          <div class="chip-row" id="res-presets">
+            <button class="chip-btn" data-w="1280" data-h="720">720p</button>
+            <button class="chip-btn active" data-w="1920" data-h="1080">1080p</button>
+            <button class="chip-btn" data-w="2560" data-h="1440">1440p</button>
+            <button class="chip-btn" data-w="3840" data-h="2160">4K</button>
+          </div>
+          <div class="custom-res-row">
+            <input type="number" id="custom-w" min="320" max="3840" step="2" value="1920" />
+            <span class="times-sep">×</span>
+            <input type="number" id="custom-h" min="240" max="2160" step="2" value="1080" />
+            <button class="secondary-btn" id="btn-set-res">Set</button>
+          </div>
+
+          <div class="control-row" style="margin-top: 10px;">
+            <label>Target FPS</label>
+            <span class="hint-text tnum" id="fps-caps-lbl">HW Max: 60 FPS</span>
+          </div>
+          <div class="chip-row" id="fps-presets">
+            <button class="chip-btn" data-fps="30">30 FPS</button>
+            <button class="chip-btn active" data-fps="60">60 FPS</button>
+            <button class="chip-btn" data-fps="120">120 FPS</button>
+            <button class="chip-btn" data-fps="240">240 FPS</button>
+          </div>
+        </div>
+
+        <button class="primary-btn full-width" id="btn-restart">
+          <span class="svg-icon icon-accent-text" style="--ic: url('icons/restart_alt.svg')"></span>
+          Apply / Restart Stream
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Studio Status Bar -->
+  <footer class="studio-statusbar tnum" id="studio-statusbar" hidden>
+    <span id="sb-left">DroidCam Port: 4747 • Web Studio: 8080</span>
+    <span id="sb-right">Client: None • Zero-Overhead JSON Sync (No MJPEG Loop)</span>
+  </footer>
+
+  <div class="toast" id="toast" hidden></div>
+
+  <script src="app.js"></script>
+</body>
+</html>

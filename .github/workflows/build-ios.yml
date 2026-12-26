@@ -1,0 +1,61 @@
+name: Build PrismCam iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "ios_app/**"
+      - ".github/workflows/build-ios.yml"
+  workflow_dispatch:
+
+jobs:
+  build-ios-ipa:
+    name: Build Unsigned PrismCam IPA
+    runs-on: macos-26
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & SDK versions
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep iphoneos || true
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios_app
+        run: xcodegen generate
+
+      - name: Build unsigned Release iOS app
+        working-directory: ios_app
+        run: |
+          xcodebuild \
+            -project PrismCam.xcodeproj \
+            -scheme PrismCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package sideload-ready unsigned IPA
+        working-directory: ios_app
+        run: |
+          mkdir -p ipa_out/Payload
+          cp -R build/Build/Products/Release-iphoneos/PrismCam.app ipa_out/Payload/PrismCam.app
+          cd ipa_out
+          zip -r -y ../PrismCam-iOS-v1.0.ipa Payload
+          ls -lh ../PrismCam-iOS-v1.0.ipa
+
+      - name: Upload PrismCam iOS IPA
+        uses: actions/upload-artifact@v4
+        with:
+          name: PrismCam-iOS-IPA
+          path: ios_app/PrismCam-iOS-v1.0.ipa
+          if-no-files-found: error

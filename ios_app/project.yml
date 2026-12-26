@@ -1,0 +1,49 @@
+name: PrismCam
+options:
+  bundleIdPrefix: com.prismcam
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "26.0"
+  generateEmptyDirectories: false
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    PRODUCT_BUNDLE_IDENTIFIER: com.prismcam.ios
+    MARKETING_VERSION: "1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    IPHONEOS_DEPLOYMENT_TARGET: "16.0"
+    TARGETED_DEVICE_FAMILY: "1,2"
+    ENABLE_BITCODE: NO
+    SWIFT_STRICT_CONCURRENCY: minimal
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Manual
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+    INFOPLIST_FILE: PrismCam/Info.plist
+    GENERATE_INFOPLIST_FILE: NO
+    ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+
+targets:
+  PrismCam:
+    type: application
+    platform: iOS
+    sources:
+      - path: PrismCam
+        excludes:
+          - Resources/web_control/**
+          - Resources/Assets.xcassets/**
+          - Info.plist
+      - path: PrismCam/Resources/Assets.xcassets
+        buildPhase: resources
+      - path: PrismCam/Resources/web_control
+        type: folder
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_NAME: PrismCam
+        PRODUCT_BUNDLE_IDENTIFIER: com.prismcam.ios
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/Frameworks"
