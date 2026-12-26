@@ -1,0 +1,233 @@
+name: Release PrismCam (Android APK + iOS IPA)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v4.3)"
+        required: true
+        default: "v4.3"
+        type: string
+      android_version:
+        description: "Android version label without leading v (blank = read from build.gradle.kts)"
+        required: false
+        default: "4.3"
+        type: string
+      ios_version:
+        description: "iOS version label without leading v (blank = read from project.yml)"
+        required: false
+        default: "1.0"
+        type: string
+      prerelease:
+        description: "Mark release as prerelease"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-android:
+    name: Build Android Release Asset
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      filename: ${{ steps.meta.outputs.filename }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve Android version
+        id: meta
+        shell: bash
+        run: |
+          VER="${{ inputs.android_version }}"
+          if [ -z "$VER" ]; then
+            VER=$(grep -E 'versionName\s*=' android_app/app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "filename=PrismCam-Android-v${VER}.apk" >> "$GITHUB_OUTPUT"
+          echo "Resolved Android filename: PrismCam-Android-v${VER}.apk"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install Latest Android SDK & Build Tools
+        shell: bash
+        run: |
+          SDK_MANAGER="${ANDROID_SDK_ROOT:-$ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDK_MANAGER" "platform-tools"
+          if ! "$SDK_MANAGER" "platforms;android-37.0" 2>/dev/null && ! "$SDK_MANAGER" "platforms;android-37" 2>/dev/null; then
+            echo "API 37 package not found on remote repository; installing API 36"
+            "$SDK_MANAGER" "platforms;android-36"
+          fi
+          "$SDK_MANAGER" "build-tools;37.0.0" 2>/dev/null || "$SDK_MANAGER" "build-tools;36.1.0" 2>/dev/null || "$SDK_MANAGER" "build-tools;36.0.0"
+
+      - name: Set up Gradle 9.3.1
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.3.1"
+
+      - name: Build installable APK
+        working-directory: android_app
+        run: gradle assembleDebug --no-daemon --stacktrace
+
+      - name: Stage versioned APK
+        shell: bash
+        run: |
+          mkdir -p release_assets
+          cp android_app/app/build/outputs/apk/debug/app-debug.apk "release_assets/${{ steps.meta.outputs.filename }}"
+          ls -lh "release_assets/${{ steps.meta.outputs.filename }}"
+
+      - name: Upload Android release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-apk
+          path: release_assets/${{ steps.meta.outputs.filename }}
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS Release Asset
+    runs-on: macos-26-intel
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      filename: ${{ steps.meta.outputs.filename }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve iOS version
+        id: meta
+        shell: bash
+        run: |
+          VER="${{ inputs.ios_version }}"
+          if [ -z "$VER" ]; then
+            VER=$(grep -E 'MARKETING_VERSION:' ios_app/project.yml | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          fi
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "filename=PrismCam-iOS-v${VER}.ipa" >> "$GITHUB_OUTPUT"
+          echo "Resolved iOS filename: PrismCam-iOS-v${VER}.ipa"
+
+      - name: Show Xcode & SDK versions
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep iphoneos || true
+
+      - name: Install XcodeGen (prebuilt universal binary)
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -q -o /tmp/xcodegen.zip -d /tmp
+          sudo mkdir -p /usr/local/bin /usr/local/share
+          sudo /tmp/xcodegen/install.sh /usr/local
+          rm -rf /tmp/xcodegen /tmp/xcodegen.zip
+          xcodegen --version
+
+      - name: Generate Xcode project
+        working-directory: ios_app
+        run: xcodegen generate
+
+      - name: Build unsigned Release iOS app
+        working-directory: ios_app
+        run: |
+          xcodebuild \
+            -project PrismCam.xcodeproj \
+            -scheme PrismCam \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package sideload-ready unsigned IPA
+        shell: bash
+        run: |
+          mkdir -p ios_app/ipa_out/Payload release_assets
+          cp -R ios_app/build/Build/Products/Release-iphoneos/PrismCam.app ios_app/ipa_out/Payload/PrismCam.app
+          (cd ios_app/ipa_out && zip -r -y "../../release_assets/${{ steps.meta.outputs.filename }}" Payload)
+          ls -lh "release_assets/${{ steps.meta.outputs.filename }}"
+
+      - name: Upload iOS release asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios-ipa
+          path: release_assets/${{ steps.meta.outputs.filename }}
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-android, build-ios]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download Android APK artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-android-apk
+          path: release_assets
+
+      - name: Download iOS IPA artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: release-ios-ipa
+          path: release_assets
+
+      - name: Generate SHA-256 checksums and release notes
+        id: notes
+        shell: bash
+        run: |
+          cd release_assets
+          sha256sum *.apk *.ipa > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          TAG="${{ inputs.tag || github.ref_name }}"
+          ANDROID_FILE="${{ needs.build-android.outputs.filename }}"
+          IOS_FILE="${{ needs.build-ios.outputs.filename }}"
+          ANDROID_VER="${{ needs.build-android.outputs.version }}"
+          IOS_VER="${{ needs.build-ios.outputs.version }}"
+          cat <<EOF > ../release_body.md
+          ## PrismCam ${TAG} — Android v${ANDROID_VER} + iOS v${IOS_VER}
+
+          High-FPS, high-bitrate native camera & screen-share streaming for **DroidCam PC Client / OBS Plugin** with an embedded, PIN-secured offline **Web Control Studio**.
+
+          ### Downloads
+          | Platform | Asset | Install Method |
+          | :--- | :--- | :--- |
+          | **Android** (API 26–37) | \`${ANDROID_FILE}\` | Sideload directly on device (allow Install Unknown Apps) |
+          | **iOS** (iOS 16–26+) | \`${IOS_FILE}\` | Unsigned IPA — sideload with **Sideloadly**, **AltStore**, or **SideStore** (free Apple ID, zero paid entitlements) |
+          | **Verification** | \`SHA256SUMS.txt\` | Verify archive integrity before installing |
+
+          ### Quick Connect (DroidCam PC Client / OBS)
+          - **Port:** \`4747\` (disable/close the official DroidCam phone app if running to avoid port conflicts).
+          - **Android USB:** Enable USB Debugging and connect via DroidCam PC Client (ADB).
+          - **iOS USB:** Plug in via Lightning/USB-C and tap **Trust This Computer** (\`usbmuxd\` forwards directly to \`127.0.0.1:4747\`).
+          - **Wi-Fi:** Same LAN via mDNS/Bonjour discovery or manual IP:Port.
+          - **Web Control Studio (OFF by default):** Enable under **Settings → Network & Web Control**, open \`http://<PHONE_IP>:8080\`, and enter the 6-digit Access PIN.
+
+          ### SHA-256 Checksums
+          \`\`\`text
+          $(cat SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: PrismCam ${{ inputs.tag || github.ref_name }} (Android v${{ needs.build-android.outputs.version }} + iOS v${{ needs.build-ios.outputs.version }})
+          prerelease: ${{ inputs.prerelease || false }}
+          generate_release_notes: true
+          body_path: release_body.md
+          files: release_assets/*

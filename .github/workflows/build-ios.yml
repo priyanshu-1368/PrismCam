@@ -34,8 +34,14 @@ jobs:
           xcodebuild -version
           xcodebuild -showsdks | grep iphoneos || true
 
-      - name: Install XcodeGen
-        run: brew install xcodegen
+      - name: Install XcodeGen (prebuilt universal binary)
+        run: |
+          curl -fsSL https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip -o /tmp/xcodegen.zip
+          unzip -q -o /tmp/xcodegen.zip -d /tmp
+          sudo mkdir -p /usr/local/bin /usr/local/share
+          sudo /tmp/xcodegen/install.sh /usr/local
+          rm -rf /tmp/xcodegen /tmp/xcodegen.zip
+          xcodegen --version
 
       - name: Generate Xcode project
         working-directory: ios_app
