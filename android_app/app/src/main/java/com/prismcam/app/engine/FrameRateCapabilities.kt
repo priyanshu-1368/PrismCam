@@ -24,7 +24,8 @@ object FrameRateCapabilities {
 
     data class Limits(val regular: Int, val highSpeed: Int) {
         val maximum: Int get() = maxOf(regular, highSpeed)
-        fun needsHighSpeed(fps: Int): Boolean = fps > regular && fps <= highSpeed
+        // Strictly reserve ConstrainedHighSpeedCaptureSession for >60 FPS (120/240) so 30/60 FPS keep full ISP sharpness.
+        fun needsHighSpeed(fps: Int): Boolean = fps > 60 && fps <= highSpeed
     }
 
     fun clampTarget(fps: Int, maximum: Int): Int = fps.coerceIn(15, maximum.coerceAtLeast(15))
@@ -45,6 +46,76 @@ object FrameRateCapabilities {
             ?: ranges.filter { it.upper >= desiredFps }
                 .minWithOrNull(compareBy<Range<Int>> { it.upper }.thenByDescending { it.lower })
             ?: ranges.maxByOrNull { it.upper }
+    }
+
+    /**
+     * Validates requested capture dimensions against BOTH Camera2 StreamConfigurationMap
+     * (MediaCodec output class first, then SurfaceTexture fallback) AND MediaCodecInfo.VideoCapabilities
+     * so unsupported sizes like missing exact 2560x1440 never cause grey frames.
+     */
+    fun selectValidatedVideoSize(
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        codec: VideoCodec,
+        requestedW: Int,
+        requestedH: Int
+    ): Size {
+        val reqW = maxOf(requestedW, requestedH)
+        val reqH = minOf(requestedW, requestedH)
+        val isHw = codec.isHardwareEncoded
+        val mime = if (codec == VideoCodec.HEVC) MediaFormat.MIMETYPE_VIDEO_HEVC else MediaFormat.MIMETYPE_VIDEO_AVC
+
+        val camCandidates = try {
+            if (isHw) {
+                val mc = map.getOutputSizes(android.media.MediaCodec::class.java)?.toList().orEmpty()
+                val st = map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                when {
+                    mc.isNotEmpty() && st.isNotEmpty() -> {
+                        val stSet = st.toSet()
+                        mc.filter { it in stSet }.ifEmpty { mc }
+                    }
+                    mc.isNotEmpty() -> mc
+                    else -> st
+                }
+            } else {
+                map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+            }
+        } catch (_: Exception) {
+            emptyList()
+        }
+
+        if (camCandidates.isEmpty()) return Size(reqW, reqH)
+
+        val encoderCaps = if (isHw) {
+            try {
+                MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+                    .filter { it.isEncoder && it.supportedTypes.any { t -> t.equals(mime, ignoreCase = true) } }
+                    .mapNotNull { info ->
+                        try {
+                            val c = info.getCapabilitiesForType(mime)
+                            if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface in c.colorFormats) c.videoCapabilities else null
+                        } catch (_: Exception) {
+                            null
+                        }
+                    }
+            } catch (_: Exception) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+
+        val verified = if (isHw && encoderCaps.isNotEmpty()) {
+            camCandidates.filter { s ->
+                s.width % 2 == 0 && s.height % 2 == 0 &&
+                    encoderCaps.any { vc ->
+                        try { vc.isSizeSupported(s.width, s.height) } catch (_: Exception) { false }
+                    }
+            }.ifEmpty { camCandidates }
+        } else {
+            camCandidates
+        }
+
+        return selectOutputSize(verified, reqW, reqH) ?: Size(reqW, reqH)
     }
 
     fun selectOutputSize(sizes: List<Size>, width: Int, height: Int): Size? {
@@ -179,12 +250,13 @@ object FrameRateCapabilities {
             val reqW = maxOf(width, height)
             val reqH = minOf(width, height)
             val surfaceSizes = try {
-                map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+                val mc = map.getOutputSizes(android.media.MediaCodec::class.java)?.toList().orEmpty()
+                mc.ifEmpty { map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty() }
             } catch (_: Exception) {
                 emptyList()
             }
             val size = if (isHw && surfaceSizes.isNotEmpty()) {
-                selectOutputSize(surfaceSizes, reqW, reqH) ?: Size(reqW, reqH)
+                selectValidatedVideoSize(map, codec, reqW, reqH)
             } else {
                 Size(reqW, reqH)
             }

@@ -59,7 +59,7 @@ object WireDiagnostics {
     }
 
     fun dumpText(): String = buildString {
-        appendLine("=== PrismCam v4.2 Wire Diagnostics ===")
+        appendLine("=== PrismCam v4.3 Wire Diagnostics ===")
         appendLine(_hardwareReport.value)
         appendLine("Encoder: ${_activeEncoderInfo.value}")
         appendLine("--- Last ${entries.size} Events ---")

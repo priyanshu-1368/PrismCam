@@ -35,6 +35,7 @@ import com.prismcam.app.engine.ScreenCaptureEngine
 import com.prismcam.app.engine.VideoHardwareEncoder
 import com.prismcam.app.engine.WebControlServer
 import com.prismcam.app.engine.WireDiagnostics
+import com.prismcam.app.model.AntiBandingMode
 import com.prismcam.app.model.FocusMode
 import com.prismcam.app.model.PrismThemeId
 import com.prismcam.app.model.StreamConfig
@@ -106,10 +107,10 @@ class PrismCamService : LifecycleService() {
         super.onCreate()
 
         videoEncoder = VideoHardwareEncoder(
-            onEncodedChunk = { bytes, _, isKey, latencyMs ->
-                streamServer.publishEncodedFrame(bytes, isKey, latencyMs)
+            onEncodedChunk = { bytes, _, isKey, latencyMs, configGen, configBytes ->
+                streamServer.publishEncodedFrame(bytes, isKey, latencyMs, configGen, configBytes)
             },
-            onCodecConfigReady = { _ -> }
+            onCodecConfigReady = { _, _ -> }
         )
 
         audioMonitor = AudioLevelMonitor(this).apply { setMuted(true) }
@@ -210,7 +211,7 @@ class PrismCamService : LifecycleService() {
             webServer.start()
             _telemetry.update { it.copy(isWebServerRunning = true) }
         }
-        WireDiagnostics.log("SVC", "PrismCamService v4.2 ready (DroidCam :${_config.value.port}, Web :${_config.value.webControlPort} enabled=${_config.value.webControlEnabled}, mDNS=${_config.value.mdnsEnabled}, theme=${savedTheme.displayName})")
+        WireDiagnostics.log("SVC", "PrismCamService v4.3 ready (DroidCam :${_config.value.port}, Web :${_config.value.webControlPort} enabled=${_config.value.webControlEnabled}, mDNS=${_config.value.mdnsEnabled}, theme=${savedTheme.displayName})")
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -243,6 +244,9 @@ class PrismCamService : LifecycleService() {
         },
         getCodecConfig = {
             videoEncoder.codecConfig
+        },
+        getCodecConfigGen = {
+            videoEncoder.currentConfigGen
         },
         getAudioConfig = {
             aacEncoder.audioConfig
@@ -717,6 +721,13 @@ class PrismCamService : LifecycleService() {
                 }
                 true to "Exposure updated"
             }
+            "antibanding" -> {
+                val mode = AntiBandingMode.fromWire(value)
+                lifecycleScope.launch(Dispatchers.Main) {
+                    updateConfig { it.copy(antiBanding = mode) }
+                }
+                true to "Anti-banding: ${mode.label}"
+            }
             "wb" -> {
                 val preset = WhiteBalancePreset.fromWire(value)
                 lifecycleScope.launch(Dispatchers.Main) {
@@ -856,7 +867,7 @@ class PrismCamService : LifecycleService() {
         }
         return JSONObject().apply {
             put("app", "PrismCam")
-            put("version", "4.2")
+            put("version", "4.3")
             put("engine", "Camera2")
             put("deviceModel", tel.deviceModel)
             put("theme", cfg.theme.displayName)
@@ -893,6 +904,7 @@ class PrismCamService : LifecycleService() {
             put("minZoomRatio", tel.minZoomRatio.toDouble())
             put("maxZoomRatio", tel.maxZoomRatio.toDouble())
             put("exposureEv", cfg.exposureEv.toDouble())
+            put("antiBanding", cfg.antiBanding.wireName)
             put("whiteBalance", cfg.whiteBalance.wireName)
             put("focusMode", cfg.focusMode.wireName)
             put("manualFocusNormalized", cfg.manualFocusNormalized.toDouble())
@@ -1148,6 +1160,20 @@ class PrismCamService : LifecycleService() {
             ThemePreferences.saveTheme(this, updated.theme)
         }
 
+        // Clear any stale DroidCam URL override when the user explicitly selects resolution or FPS on phone.
+        if (old.resolution != updated.resolution ||
+            old.useCustomResolution != updated.useCustomResolution ||
+            old.customWidth != updated.customWidth ||
+            old.customHeight != updated.customHeight
+        ) {
+            clientSizeOverride = null
+            cameraEngine.clearSizeOverride()
+        }
+        if (old.targetFps != updated.targetFps) {
+            clientFpsOverride = null
+            cameraEngine.clearFpsOverride()
+        }
+
         val isScreen = updated.source == StreamSource.SCREEN
         if (old.selectedCameraId != updated.selectedCameraId ||
             old.useFrontCamera != updated.useFrontCamera ||
@@ -1255,7 +1281,7 @@ class PrismCamService : LifecycleService() {
         )
         val cfg = _config.value
         val ip = _telemetry.value.localIp
-        val title = if (isScreen) "PrismCam v4.2 • Screen Share" else "PrismCam v4.2 • Live (${cfg.codec.shortLabel})"
+        val title = if (isScreen) "PrismCam v4.3 • Screen Share" else "PrismCam v4.3 • Live (${cfg.codec.shortLabel})"
         return NotificationCompat.Builder(this, PrismCamApp.STREAM_CHANNEL_ID)
             .setSmallIcon(android.R.drawable.presence_video_online)
             .setContentTitle(title)

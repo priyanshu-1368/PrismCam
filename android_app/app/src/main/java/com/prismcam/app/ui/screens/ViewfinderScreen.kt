@@ -56,6 +56,7 @@ import androidx.compose.material.icons.rounded.Flip
 import androidx.compose.material.icons.rounded.GridOff
 import androidx.compose.material.icons.rounded.GridOn
 import androidx.compose.material.icons.rounded.StopCircle
+import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Slider
@@ -71,6 +72,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -102,6 +104,7 @@ import com.prismcam.app.model.StreamConfig
 import com.prismcam.app.model.StreamTelemetry
 import com.prismcam.app.ui.components.ExposureSlider
 import com.prismcam.app.ui.components.GlassPill
+import com.prismcam.app.ui.components.ProRulerSlider
 import com.prismcam.app.ui.theme.GlassBorder
 import com.prismcam.app.ui.theme.GlassOverlay
 import com.prismcam.app.ui.theme.LocalPrismColors
@@ -145,8 +148,7 @@ fun ViewfinderScreen(
     var controlsVisible by remember { mutableStateOf(true) }
     var evExpanded by remember { mutableStateOf(false) }
     var focusExpanded by remember { mutableStateOf(false) }
-    var zoomRulerVisible by remember { mutableStateOf(false) }
-    var zoomActivityTick by remember { mutableIntStateOf(0) }
+    var zoomExpanded by remember { mutableStateOf(false) }
     var lastHapticStop by remember { mutableIntStateOf(-1) }
     var interactionTick by remember { mutableIntStateOf(0) }
     var focusReticle by remember { mutableStateOf(FocusReticleState()) }
@@ -154,16 +156,8 @@ fun ViewfinderScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
 
     LaunchedEffect(config.zoomRatio) {
-        if (abs(config.zoomRatio - liveZoom) > 0.05f && !zoomRulerVisible) {
+        if (abs(config.zoomRatio - liveZoom) > 0.05f && !zoomExpanded) {
             liveZoom = config.zoomRatio
-        }
-    }
-
-    // Realme-style auto-collapse zoom ruler 1.8s after last pinch/drag (HUD itself stays permanently visible)
-    LaunchedEffect(zoomRulerVisible, zoomActivityTick) {
-        if (zoomRulerVisible) {
-            delay(1800L)
-            zoomRulerVisible = false
         }
     }
 
@@ -193,8 +187,10 @@ fun ViewfinderScreen(
         interactionTick++
     }
 
-    fun applyZoom(nextRatio: Float, showRuler: Boolean = true) {
-        val clamped = nextRatio.coerceIn(telemetry.minZoomRatio, telemetry.maxZoomRatio)
+    fun applyZoom(nextRatio: Float, expandSlider: Boolean = false) {
+        val safeMin = telemetry.minZoomRatio.coerceAtLeast(0.5f)
+        val safeMax = telemetry.maxZoomRatio.coerceAtLeast(safeMin + 0.5f)
+        val clamped = nextRatio.coerceIn(safeMin, safeMax)
         val stopBucket = (clamped * 2f).roundToInt()
         if (stopBucket != lastHapticStop && (abs(clamped - 0.6f) < 0.08f || abs(clamped - 1.0f) < 0.08f || abs(clamped - 2.0f) < 0.08f || abs(clamped - 5.0f) < 0.08f)) {
             lastHapticStop = stopBucket
@@ -202,9 +198,10 @@ fun ViewfinderScreen(
         }
         liveZoom = clamped
         onZoomChange(clamped)
-        if (showRuler) {
-            zoomRulerVisible = true
-            zoomActivityTick++
+        if (expandSlider) {
+            evExpanded = false
+            focusExpanded = false
+            zoomExpanded = true
         }
     }
 
@@ -229,7 +226,7 @@ fun ViewfinderScreen(
             onSurfaceSizeChanged = onSurfaceSizeChanged,
             onSurfaceDestroyed = onSurfaceDestroyed,
             onPinchZoom = { newZoom ->
-                applyZoom(newZoom, showRuler = true)
+                applyZoom(newZoom, expandSlider = true)
             },
             onSingleTap = { offset ->
                 if (config.oledSaverEnabled) return@StableCameraPreview
@@ -290,25 +287,6 @@ fun ViewfinderScreen(
             FocusBracketReticle(color = if (focusReticle.locked) palette.accent else Color.White)
         }
 
-        // Realme Camera-style floating live zoom readout & horizontal tick ruler (works even when HUD is hidden!)
-        AnimatedVisibility(
-            visible = zoomRulerVisible && !config.oledSaverEnabled,
-            enter = fadeIn(tween(140)) + scaleIn(initialScale = 0.92f, animationSpec = spring(stiffness = Spring.StiffnessMedium)),
-            exit = fadeOut(tween(200)) + scaleOut(targetScale = 0.94f),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .displayCutoutPadding()
-                .padding(bottom = if (controlsVisible) 156.dp else 44.dp)
-        ) {
-            RealmeZoomRuler(
-                zoomRatio = liveZoom,
-                minZoom = telemetry.minZoomRatio,
-                maxZoom = telemetry.maxZoomRatio,
-                onZoomDragged = { newZ -> applyZoom(newZ, showRuler = true) }
-            )
-        }
-
         // Tiny subtle corner live dot when HUD hidden
         if (!controlsVisible && !config.oledSaverEnabled) {
             Box(
@@ -337,10 +315,15 @@ fun ViewfinderScreen(
                 liveZoom = liveZoom,
                 evExpanded = evExpanded,
                 focusExpanded = focusExpanded,
+                zoomExpanded = zoomExpanded,
                 onBackToHub = onBackToHub,
                 onEndLive = onEndLive,
                 onZoomPreset = { ratio ->
-                    applyZoom(ratio, showRuler = true)
+                    applyZoom(ratio, expandSlider = false)
+                    registerInteraction()
+                },
+                onZoomSliderChange = { ratio ->
+                    applyZoom(ratio, expandSlider = true)
                     registerInteraction()
                 },
                 onToggleTorch = { registerInteraction(); onToggleTorch() },
@@ -351,16 +334,25 @@ fun ViewfinderScreen(
                     controlsVisible = false
                     evExpanded = false
                     focusExpanded = false
+                    zoomExpanded = false
                     onToggleOledSaver()
+                },
+                onToggleZoom = {
+                    registerInteraction()
+                    evExpanded = false
+                    focusExpanded = false
+                    zoomExpanded = !zoomExpanded
                 },
                 onToggleEv = {
                     registerInteraction()
                     focusExpanded = false
+                    zoomExpanded = false
                     evExpanded = !evExpanded
                 },
                 onToggleFocus = {
                     registerInteraction()
                     evExpanded = false
+                    zoomExpanded = false
                     focusExpanded = !focusExpanded
                 },
                 onExposureChange = { registerInteraction(); onExposureChange(it) },
@@ -406,6 +398,13 @@ private fun StableCameraPreview(
     onLongPress: (Offset) -> Unit,
     modifier: Modifier = Modifier
 ) {
+    val currentGetZoom by rememberUpdatedState(getCurrentZoom)
+    val currentOnPinchZoom by rememberUpdatedState(onPinchZoom)
+    val currentOnSingleTap by rememberUpdatedState(onSingleTap)
+    val currentOnLongPress by rememberUpdatedState(onLongPress)
+    val currentMinZoom by rememberUpdatedState(minZoom)
+    val currentMaxZoom by rememberUpdatedState(maxZoom)
+
     AndroidView(
         factory = { ctx ->
             TextureView(ctx).apply {
@@ -437,8 +436,8 @@ private fun StableCameraPreview(
         update = { tv ->
             tv.scaleX = if (mirrorEnabled) -1f else 1f
         },
-        modifier = modifier.pointerInput(pinchEnabled, minZoom, maxZoom) {
-            // Unified gesture recognizer: multi-touch pinch NEVER triggers single-tap HUD toggle!
+        modifier = modifier.pointerInput(pinchEnabled) {
+            // Unified gesture recognizer using fresh rememberUpdatedState references so pinch NEVER locks!
             awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val downPos = down.position
@@ -454,10 +453,12 @@ private fun StableCameraPreview(
 
                     if (pressed.size >= 2 && pinchEnabled) {
                         val zoomDelta = event.calculateZoom()
-                        if (abs(zoomDelta - 1f) > 0.005f) {
+                        if (abs(zoomDelta - 1f) > 0.004f) {
                             pinched = true
-                            val next = (getCurrentZoom() * zoomDelta).coerceIn(minZoom, maxZoom)
-                            onPinchZoom(next)
+                            val safeMin = currentMinZoom.coerceAtLeast(0.5f)
+                            val safeMax = currentMaxZoom.coerceAtLeast(safeMin + 0.5f)
+                            val next = (currentGetZoom() * zoomDelta).coerceIn(safeMin, safeMax)
+                            currentOnPinchZoom(next)
                             event.changes.forEach { if (it.positionChanged()) it.consume() }
                         }
                     } else if (!pinched && pressed.size == 1) {
@@ -466,13 +467,13 @@ private fun StableCameraPreview(
                             movedFar = true
                         } else if (!longPressed && !movedFar && (System.currentTimeMillis() - downTime) > 550L) {
                             longPressed = true
-                            onLongPress(downPos)
+                            currentOnLongPress(downPos)
                         }
                     }
                 }
 
                 if (!pinched && !movedFar && !longPressed) {
-                    onSingleTap(downPos)
+                    currentOnSingleTap(downPos)
                 }
             }
         }
@@ -571,14 +572,17 @@ private fun ViewfinderHudOverlay(
     liveZoom: Float,
     evExpanded: Boolean,
     focusExpanded: Boolean,
+    zoomExpanded: Boolean,
     onBackToHub: () -> Unit,
     onEndLive: () -> Unit,
     onZoomPreset: (Float) -> Unit,
+    onZoomSliderChange: (Float) -> Unit,
     onToggleTorch: () -> Unit,
     onFlipCamera: () -> Unit,
     onToggleGrid: () -> Unit,
     onToggleMirror: () -> Unit,
     onToggleOledSaver: () -> Unit,
+    onToggleZoom: () -> Unit,
     onToggleEv: () -> Unit,
     onToggleFocus: () -> Unit,
     onExposureChange: (Float) -> Unit,
@@ -724,6 +728,44 @@ private fun ViewfinderHudOverlay(
                 }
             }
 
+            AnimatedVisibility(visible = zoomExpanded, enter = fadeIn(tween(150)), exit = fadeOut(tween(150))) {
+                val safeMin = telemetry.minZoomRatio.coerceAtLeast(0.5f)
+                val safeMax = telemetry.maxZoomRatio.coerceAtLeast(safeMin + 0.5f)
+                Surface(
+                    shape = RoundedCornerShape(20.dp),
+                    color = Color(0xD9121514),
+                    border = BorderStroke(1.dp, GlassBorder),
+                    modifier = Modifier.fillMaxWidth(0.92f)
+                ) {
+                    ProRulerSlider(
+                        value = liveZoom.coerceIn(safeMin, safeMax),
+                        minValue = safeMin,
+                        maxValue = safeMax,
+                        defaultValue = 1.0f.coerceIn(safeMin, safeMax),
+                        formattedValue = String.format("%.2fx", liveZoom.coerceIn(safeMin, safeMax)),
+                        onValueChange = onZoomSliderChange,
+                        logarithmic = true,
+                        majorStops = listOf(0.6f, 1.0f, 2.0f, 5.0f, safeMax),
+                        leadingLabel = {
+                            Text(
+                                text = String.format("%.1fx", safeMin),
+                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                color = palette.textSecondary
+                            )
+                        },
+                        trailingLabel = {
+                            Text(
+                                text = String.format("%.1fx", safeMax),
+                                style = MaterialTheme.typography.labelSmall.tabular(),
+                                color = palette.textSecondary
+                            )
+                        },
+                        tickCount = 32,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                    )
+                }
+            }
+
             AnimatedVisibility(visible = evExpanded, enter = fadeIn(tween(150)), exit = fadeOut(tween(150))) {
                 Surface(
                     shape = RoundedCornerShape(20.dp),
@@ -830,6 +872,7 @@ private fun ViewfinderHudOverlay(
                         onClick = onToggleGrid
                     )
                     UniformHudButton(Icons.Rounded.DarkMode, "OLED", config.oledSaverEnabled, onClick = onToggleOledSaver)
+                    UniformHudButton(Icons.Rounded.ZoomIn, "Zoom", zoomExpanded || abs(liveZoom - 1.0f) > 0.08f, onClick = onToggleZoom)
                     UniformHudButton(Icons.Rounded.Exposure, "EV", evExpanded || config.exposureEv != 0f, onClick = onToggleEv)
                     UniformHudButton(
                         Icons.Rounded.CenterFocusStrong,

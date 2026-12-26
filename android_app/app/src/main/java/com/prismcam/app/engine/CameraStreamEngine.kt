@@ -386,6 +386,14 @@ class CameraStreamEngine(
         }
     }
 
+    fun clearSizeOverride() {
+        desiredSizeOverride = null
+    }
+
+    fun clearFpsOverride() {
+        desiredFpsOverride = null
+    }
+
     fun requestKeyFrame() {
         cameraHandler.post { videoEncoder.requestKeyFrame() }
     }
@@ -479,6 +487,15 @@ class CameraStreamEngine(
                 (old.hdrEnabled != newConfig.hdrEnabled && effCodec == VideoCodec.HEVC)
 
             if (needSessionRestart) {
+                val encParamsChanged = (desiredSizeOverride == null && (old.activeWidth != newConfig.activeWidth || old.activeHeight != newConfig.activeHeight)) ||
+                    (desiredFpsOverride == null && old.targetFps != newConfig.targetFps) ||
+                    (desiredWithStream && activeSessionCodec != effCodec) ||
+                    (old.hdrEnabled != newConfig.hdrEnabled && effCodec == VideoCodec.HEVC)
+                // Always close old session & clear stale SPS/PPS before reconfiguring new WxH/FPS/codec.
+                closeSessionOnThread()
+                if (encParamsChanged) {
+                    videoEncoder.stop()
+                }
                 createCaptureSessionOnThread(forceStandard = false)
                 return@post
             }
@@ -749,6 +766,7 @@ class CameraStreamEngine(
         WireDiagnostics.setHardwareReport(
             "Lens: $cameraId • AE FPS: [$aeStr]\n" +
                 "Limits @ ${cfg.activeWidth}x${cfg.activeHeight} (${codec.shortLabel}): Reg=${limits.regular} HS=${limits.highSpeed}\n" +
+                "Zoom: ${"%.2f".format(minZ)}x–${"%.2f".format(maxZ)}x • AntiBanding=${cfg.antiBanding.label}\n" +
                 "HEVC=$cachedHevcSupported • HDR=$hdrOk ($hdrNote) • MinFocus=${"%.2f".format(activeMinFocusDistance)}D"
         )
     }
@@ -767,7 +785,7 @@ class CameraStreamEngine(
         val requestedSize = desiredSizeOverride ?: cfg.toLandscapeSize()
         val rawReqFps = (desiredFpsOverride ?: cfg.targetFps).coerceIn(15, 240)
 
-        val videoSize = chooseOptimalSize(map, streamCodec, requestedSize)
+        val videoSize = FrameRateCapabilities.selectValidatedVideoSize(map, streamCodec, requestedSize.width, requestedSize.height)
         val limits = FrameRateCapabilities.limits(cameraManager, device.id, videoSize.width, videoSize.height, streamCodec)
         activeFpsLimits = limits
         val clampedFps = if (forceStandard) {
@@ -789,10 +807,12 @@ class CameraStreamEngine(
         val hsRanges = if (hsMatchSize != null) {
             try { map.getHighSpeedVideoFpsRangesFor(hsMatchSize) } catch (_: Exception) { null }
         } else null
+        // Strictly use standard CameraCaptureSession for 30 & 60 FPS so full-quality ISP sharpening runs!
         val useHighSpeed = !forceStandard &&
             !wantHdr &&
             useStream &&
             streamCodec.isHardwareEncoded &&
+            clampedFps > 60 &&
             limits.needsHighSpeed(clampedFps) &&
             hsRanges != null &&
             hsRanges.any { it.upper >= clampedFps }
@@ -810,8 +830,12 @@ class CameraStreamEngine(
 
         Log.i(
             TAG,
-            "Camera2 id=${device.id} size=${videoSize.width}x${videoSize.height} codec=${streamCodec.wireName} " +
-                "fps=$clampedFps (regMax=${limits.regular}, hsMax=${limits.highSpeed}) hs=$useHighSpeed wantHdr=$wantHdr range=$activeFpsRange"
+            "Camera2 id=${device.id} req=${requestedSize.width}x${requestedSize.height} -> cam2=${videoSize.width}x${videoSize.height} " +
+                "codec=${streamCodec.wireName} fps=$clampedFps (regMax=${limits.regular}, hsMax=${limits.highSpeed}) hs=$useHighSpeed wantHdr=$wantHdr range=$activeFpsRange"
+        )
+        WireDiagnostics.log(
+            "SIZE",
+            "req=${requestedSize.width}x${requestedSize.height} -> cam2=${videoSize.width}x${videoSize.height}@${clampedFps} (${streamCodec.shortLabel}, hs=$useHighSpeed, range=$activeFpsRange)"
         )
 
         // Build stream target surface first so we know if Tier 1 HDR actually succeeded
@@ -879,7 +903,8 @@ class CameraStreamEngine(
         // draining YUV_420_888 ImageReader so MediaTek/Realme/Xiaomi HALs start pushing
         // frames into MediaCodec.createInputSurface() immediately!
         if (useStream && streamCodec.isHardwareEncoded && !useHighSpeed && !actualHdr && !activeSessionHasPreview) {
-            createDummyConsumerReader(videoSize)?.surface?.let { if (it.isValid) targets.add(it) }
+            val dummySize = chooseDummyConsumerSize(map, videoSize)
+            createDummyConsumerReader(dummySize)?.surface?.let { if (it.isValid) targets.add(it) }
         } else if (streamCodec.isHardwareEncoded) {
             closeImageReaderOnThread()
         }
@@ -953,6 +978,13 @@ class CameraStreamEngine(
             Log.e(TAG, "createCaptureSession failed", e)
             if (useHighSpeed) createCaptureSessionOnThread(forceStandard = true)
         }
+    }
+
+    private fun chooseDummyConsumerSize(map: StreamConfigurationMap, videoSize: Size): Size {
+        val yuvSizes = try { map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty() } catch (_: Exception) { emptyList() }
+        val small = yuvSizes.filter { it.width >= 320 && it.height >= 240 && it.width <= 640 && it.height <= 480 }
+            .minByOrNull { abs(it.width.toFloat() / it.height.toFloat() - videoSize.width.toFloat() / videoSize.height.toFloat()) }
+        return small ?: Size(minOf(videoSize.width, 640).coerceAtLeast(320), minOf(videoSize.height, 360).coerceAtLeast(240))
     }
 
     private fun createDummyConsumerReader(size: Size): ImageReader? {
@@ -1081,13 +1113,39 @@ class CameraStreamEngine(
         if (isIntKeySupported(chars, CameraCharacteristics.CONTROL_AVAILABLE_VIDEO_STABILIZATION_MODES, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)) {
             builder.set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
         }
-        if (isIntKeySupported(chars, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_FAST)) {
-            builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+        // Keep full-quality ISP sharpening & detail for 30/60 FPS standard sessions;
+        // preserve FAST only for >60 FPS constrained high-speed sessions.
+        if (!isHighSpeedSession) {
+            if (isIntKeySupported(chars, CameraCharacteristics.LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)) {
+                builder.set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_ON)
+            }
+            when {
+                isIntKeySupported(chars, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_HIGH_QUALITY) ->
+                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_HIGH_QUALITY)
+                isIntKeySupported(chars, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_FAST) ->
+                    builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+            }
+            when {
+                isIntKeySupported(chars, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY) ->
+                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_HIGH_QUALITY)
+                isIntKeySupported(chars, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL) ->
+                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_MINIMAL)
+                isIntKeySupported(chars, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, CaptureRequest.NOISE_REDUCTION_MODE_FAST) ->
+                    builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            }
+        } else {
+            if (isIntKeySupported(chars, CameraCharacteristics.EDGE_AVAILABLE_EDGE_MODES, CaptureRequest.EDGE_MODE_FAST)) {
+                builder.set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_FAST)
+            }
+            if (isIntKeySupported(chars, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
+                builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
+            }
         }
-        if (isIntKeySupported(chars, CameraCharacteristics.NOISE_REDUCTION_AVAILABLE_NOISE_REDUCTION_MODES, CaptureRequest.NOISE_REDUCTION_MODE_FAST)) {
-            builder.set(CaptureRequest.NOISE_REDUCTION_MODE, CaptureRequest.NOISE_REDUCTION_MODE_FAST)
-        }
-        if (isIntKeySupported(chars, CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)) {
+        // Apply user-configured Anti-Banding (defaults to 50 Hz to eliminate indoor LED/tubelight flicker!).
+        val desiredAb = cfg.antiBanding.cameraMode
+        if (isIntKeySupported(chars, CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, desiredAb)) {
+            builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, desiredAb)
+        } else if (isIntKeySupported(chars, CameraCharacteristics.CONTROL_AE_AVAILABLE_ANTIBANDING_MODES, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)) {
             builder.set(CaptureRequest.CONTROL_AE_ANTIBANDING_MODE, CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO)
         }
 

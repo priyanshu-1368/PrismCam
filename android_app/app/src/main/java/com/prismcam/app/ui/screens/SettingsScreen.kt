@@ -86,6 +86,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import com.prismcam.app.engine.WireDiagnostics
+import com.prismcam.app.model.AntiBandingMode
 import com.prismcam.app.model.BitratePreset
 import com.prismcam.app.model.FocusMode
 import com.prismcam.app.model.PrismThemeId
@@ -173,7 +174,7 @@ fun SettingsScreen(
                     overflow = TextOverflow.Ellipsis
                 )
                 Text(
-                    text = if (selectedCategory == null) "PrismCam v4.2 • Tap a category to configure" else "Settings / ${selectedCategory.title}",
+                    text = if (selectedCategory == null) "PrismCam v4.3 • Tap a category to configure" else "Settings / ${selectedCategory.title}",
                     style = MaterialTheme.typography.bodySmall,
                     color = palette.textSecondary,
                     maxLines = 1,
@@ -389,7 +390,7 @@ private fun SettingsCategoryMenu(
 
         Spacer(modifier = Modifier.height(4.dp))
         Text(
-            text = "PrismCam v4.2 • Native Camera2 + HandyCam DroidCam Protocol (GPL-3.0)",
+            text = "PrismCam v4.3 • Native Camera2 + HandyCam DroidCam Protocol (GPL-3.0)",
             style = MaterialTheme.typography.bodySmall,
             color = palette.textSecondary,
             modifier = Modifier.padding(horizontal = 4.dp)
@@ -597,6 +598,27 @@ private fun SourceCameraSubScreen(
                     subtitle = "Locks phone UI to landscape for desk/tripod mounting",
                     checked = config.landscapeLock,
                     onCheckedChange = { v -> onUpdateConfig { it.copy(landscapeLock = v) } }
+                )
+
+                Spacer(modifier = Modifier.height(14.dp))
+                Text("Anti-Banding (Flicker Reduction)", style = MaterialTheme.typography.titleSmall, color = palette.textPrimary)
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    AntiBandingMode.entries.forEach { ab ->
+                        SelectablePillButton(
+                            text = ab.label,
+                            selected = config.antiBanding == ab,
+                            onClick = { onUpdateConfig { it.copy(antiBanding = ab) } },
+                            modifier = Modifier.weight(1f),
+                            height = 34.dp
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "50 Hz (default) locks shutter speed to eliminate LED/tubelight flicker in India/EU/UK.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = palette.textSecondary
                 )
 
                 Spacer(modifier = Modifier.height(12.dp))
@@ -920,6 +942,12 @@ private fun VideoFormatSubScreen(
                     )
                 }
             }
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Note: >60 FPS uses high-speed sensor mode and requires bright/DC flicker-free lighting.",
+                style = MaterialTheme.typography.bodySmall,
+                color = palette.textSecondary
+            )
             if (isScreen) {
                 Spacer(modifier = Modifier.height(8.dp))
                 Text(

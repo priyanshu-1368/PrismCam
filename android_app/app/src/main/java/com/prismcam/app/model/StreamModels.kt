@@ -182,6 +182,22 @@ enum class BitratePreset(val mbps: Int, val label: String) {
     M60(60, "60M")
 }
 
+enum class AntiBandingMode(val label: String, val wireName: String, val cameraMode: Int) {
+    HZ_50("50 Hz", "50hz", CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_50HZ),
+    HZ_60("60 Hz", "60hz", CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_60HZ),
+    AUTO("Auto", "auto", CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_AUTO),
+    OFF("Off", "off", CaptureRequest.CONTROL_AE_ANTIBANDING_MODE_OFF);
+
+    companion object {
+        fun fromWire(raw: String?): AntiBandingMode = when (raw?.lowercase()) {
+            "60hz", "60" -> HZ_60
+            "auto" -> AUTO
+            "off" -> OFF
+            else -> HZ_50
+        }
+    }
+}
+
 enum class FocusMode(val label: String, val wireName: String) {
     AUTO("Auto", "auto"),
     TAP_LOCK("Tap + Lock", "tap_lock"),
@@ -254,6 +270,7 @@ data class StreamConfig(
     val micMuted: Boolean = true, // STRICTLY OFF by default on every launch
     val audioSampleRate: Int = 44100,
     val exposureEv: Float = 0f,
+    val antiBanding: AntiBandingMode = AntiBandingMode.HZ_50,
     val whiteBalance: WhiteBalancePreset = WhiteBalancePreset.AUTO,
     val focusMode: FocusMode = FocusMode.AUTO,
     val manualFocusNormalized: Float = 0.25f, // 0f = Infinity, 1f = Macro
@@ -276,9 +293,10 @@ data class StreamConfig(
 
     fun effectiveBitrateBps(width: Int = activeWidth, height: Int = activeHeight, fps: Int = targetFps): Int {
         return if (bitrateAuto) {
-            ((width.toLong() * height.toLong() * fps.coerceAtLeast(15)) / 6L)
+            // Generous FPS-proportional bitrate (e.g., ~31 Mbps at 1080p60) to keep 60 FPS razor-sharp.
+            ((width.toLong() * height.toLong() * fps.coerceAtLeast(15)) / 4L)
                 .toInt()
-                .coerceIn(1_000_000, 65_000_000)
+                .coerceIn(2_000_000, 65_000_000)
         } else {
             bitrateMbps.coerceIn(2, 65) * 1_000_000
         }

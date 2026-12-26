@@ -39,7 +39,9 @@ data class EncodedPacket(
     val sequence: Long,
     val bytes: ByteArray,
     val ptsUs: Long,
-    val isKeyFrame: Boolean
+    val isKeyFrame: Boolean,
+    val configGen: Long = 0L,
+    val configBytes: ByteArray? = null
 )
 
 data class ServerMetrics(
@@ -76,6 +78,7 @@ class DroidCamStreamServer(
     private val onStreamRequestHint: (codec: VideoCodec, requestedSize: Size?, requestedFps: Int?) -> Unit,
     private val onRequestKeyFrame: () -> Unit,
     private val getCodecConfig: () -> ByteArray?,
+    private val getCodecConfigGen: () -> Long = { 0L },
     private val getAudioConfig: () -> ByteArray?,
     private val onRemoteControl: (action: String, value: String?) -> Boolean
 ) {
@@ -198,9 +201,22 @@ class DroidCamStreamServer(
         }
     }
 
-    fun publishEncodedFrame(bytes: ByteArray, isKeyFrame: Boolean, latencyMs: Int) {
+    fun publishEncodedFrame(
+        bytes: ByteArray,
+        isKeyFrame: Boolean,
+        latencyMs: Int,
+        configGen: Long = 0L,
+        configBytes: ByteArray? = null
+    ) {
         if (encodedSockets.isEmpty()) return
-        val pkt = EncodedPacket(encodedSeq.incrementAndGet(), bytes, streamRelativePtsUs(), isKeyFrame)
+        val pkt = EncodedPacket(
+            sequence = encodedSeq.incrementAndGet(),
+            bytes = bytes,
+            ptsUs = streamRelativePtsUs(),
+            isKeyFrame = isKeyFrame,
+            configGen = configGen,
+            configBytes = configBytes
+        )
         encodeLatencyMs.set(latencyMs.coerceAtLeast(1))
         encodedFlow.tryEmit(pkt)
     }
@@ -323,11 +339,11 @@ class DroidCamStreamServer(
                 method == "GET" && path == "/" -> {
                     val webPort = webPortRef.get()
                     val html = """
-                        <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>PrismCam v4.2</title>
+                        <!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><title>PrismCam v4.3</title>
                         <style>body{background:#0B0D0C;color:#F8FAFC;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0}
                         .card{background:#151817;border:1px solid #262B29;border-radius:16px;padding:24px 28px;max-width:440px;text-align:center}
                         a{display:inline-block;margin-top:14px;padding:10px 18px;border-radius:10px;background:#A3E635;color:#0B0D0C;text-decoration:none;font-weight:700}</style></head>
-                        <body><div class="card"><h2>PrismCam v4.2 • DroidCam Port ($port)</h2>
+                        <body><div class="card"><h2>PrismCam v4.3 • DroidCam Port ($port)</h2>
                         <p style="color:#94A3B8">Connect DroidCam PC Client / OBS Plugin directly to port $port, or open the offline Web Control Studio:</p>
                         <a id="w" href="http://127.0.0.1:$webPort">Open Web Control Studio (:$webPort)</a>
                         <script>document.getElementById('w').href=location.protocol+'//'+location.hostname+':$webPort';</script></div></body></html>
@@ -417,7 +433,8 @@ class DroidCamStreamServer(
             }
 
             writeStreamPacket(out, hdr, NO_PTS, cfg)
-            WireDiagnostics.log("TX", "$remoteIp sent $label config pts=-1 size=${cfg.size}B (+${SystemClock.elapsedRealtime() - connectMs}ms)")
+            var sentConfigGen = getCodecConfigGen()
+            WireDiagnostics.log("TX", "$remoteIp sent $label config gen=$sentConfigGen pts=-1 size=${cfg.size}B (+${SystemClock.elapsedRealtime() - connectMs}ms)")
             onRequestKeyFrame()
 
             var waitingForKey = true
@@ -440,6 +457,26 @@ class DroidCamStreamServer(
                     continue
                 }
                 idleCount = 0
+
+                // Resolution / FPS / codec changed mid-session: ALWAYS emit fresh SPS/PPS/VPS config
+                // packet (pts=-1L) before the next IDR so FFmpeg/DroidCam never decodes with stale CSD (grey screen)!
+                if (pkt.configGen > 0L && pkt.configGen != sentConfigGen) {
+                    val freshCfg = pkt.configBytes ?: getCodecConfig()
+                    if (freshCfg != null && freshCfg.isNotEmpty()) {
+                        try {
+                            writeStreamPacket(out, hdr, NO_PTS, freshCfg)
+                            sentConfigGen = pkt.configGen
+                            waitingForKey = true
+                            onRequestKeyFrame()
+                            lastKeyReqMs = SystemClock.elapsedRealtime()
+                            WireDiagnostics.log("TX", "$remoteIp RESYNC $label config gen=$sentConfigGen size=${freshCfg.size}B")
+                        } catch (ioe: IOException) {
+                            disconnectReason = "IOException on config resync: ${ioe.message}"
+                            break
+                        }
+                    }
+                    if (!pkt.isKeyFrame) continue
+                }
 
                 if (lastSeq >= 0L && pkt.sequence > lastSeq + 1L && !pkt.isKeyFrame) {
                     waitingForKey = true

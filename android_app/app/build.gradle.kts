@@ -13,8 +13,8 @@ android {
         applicationId = "com.prismcam.app"
         minSdk = 26
         targetSdk = 37
-        versionCode = 12
-        versionName = "4.2"
+        versionCode = 13
+        versionName = "4.3"
 
         vectorDrawables {
             useSupportLibrary = true

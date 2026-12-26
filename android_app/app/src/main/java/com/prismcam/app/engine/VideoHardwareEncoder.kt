@@ -11,6 +11,7 @@ import android.util.Log
 import android.view.Surface
 import com.prismcam.app.model.VideoCodec
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Unified zero-copy hardware video encoder (H.264/AVC & HEVC/H.265 + optional HLG10 HDR).
@@ -25,13 +26,14 @@ import java.util.concurrent.atomic.AtomicBoolean
  * PC Client receives the exact binary config packet (ptsUs = -1L) on connect.
  */
 class VideoHardwareEncoder(
-    private val onEncodedChunk: (bytes: ByteArray, ptsUs: Long, isKeyFrame: Boolean, latencyMs: Int) -> Unit,
-    private val onCodecConfigReady: (configBytes: ByteArray) -> Unit = {}
+    private val onEncodedChunk: (bytes: ByteArray, ptsUs: Long, isKeyFrame: Boolean, latencyMs: Int, configGen: Long, configBytes: ByteArray?) -> Unit,
+    private val onCodecConfigReady: (configBytes: ByteArray, configGen: Long) -> Unit = { _, _ -> }
 ) {
     private var codec: MediaCodec? = null
     private var inputSurface: Surface? = null
     private var drainThread: Thread? = null
     private val running = AtomicBoolean(false)
+    private val configGenCounter = AtomicLong(0L)
 
     private var configuredWidth = 0
     private var configuredHeight = 0
@@ -46,6 +48,10 @@ class VideoHardwareEncoder(
 
     @Volatile
     var codecConfig: ByteArray? = null
+        private set
+
+    @Volatile
+    var currentConfigGen: Long = 0L
         private set
 
     private val bufferInfo = MediaCodec.BufferInfo()
@@ -197,7 +203,8 @@ class VideoHardwareEncoder(
                 )
             )
         } else {
-            val tier1Label = if (videoCodec == VideoCodec.HEVC) "HEVC Main Low-Latency" else "AVC Low-Latency CBR"
+            // Tier 1: Prefer VBR for sharper high-motion detail at 60 FPS (falls back to CBR in Tier 2).
+            val tier1Label = if (videoCodec == VideoCodec.HEVC) "HEVC Main VBR Low-Latency" else "AVC High VBR Low-Latency"
             list.add(
                 FormatAttempt(
                     tier = 1,
@@ -210,7 +217,7 @@ class VideoHardwareEncoder(
                         setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
                         setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
                         setInteger(MediaFormat.KEY_PRIORITY, 0)
-                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR)
+                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, fps.toFloat())
                             setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
@@ -320,8 +327,10 @@ class VideoHardwareEncoder(
                                 offset += p.size
                             }
                             codecConfig = combined
-                            onCodecConfigReady(combined)
-                            WireDiagnostics.log("ENC", "Captured ${configuredCodec.wireName} CSD config (${combined.size}B) via FORMAT_CHANGED")
+                            val gen = configGenCounter.incrementAndGet()
+                            currentConfigGen = gen
+                            onCodecConfigReady(combined, gen)
+                            WireDiagnostics.log("ENC", "Captured ${configuredCodec.wireName} CSD gen=$gen (${combined.size}B) ${configuredWidth}x${configuredHeight} via FORMAT_CHANGED")
                         }
                     } catch (_: Exception) {
                     }
@@ -348,10 +357,14 @@ class VideoHardwareEncoder(
 
                             if (isConfig) {
                                 codecConfig = chunk
-                                onCodecConfigReady(chunk)
-                                WireDiagnostics.log("ENC", "Captured inline ${configuredCodec.wireName} CSD config (${chunk.size}B)")
+                                val gen = configGenCounter.incrementAndGet()
+                                currentConfigGen = gen
+                                onCodecConfigReady(chunk, gen)
+                                WireDiagnostics.log("ENC", "Captured inline ${configuredCodec.wireName} CSD gen=$gen (${chunk.size}B) ${configuredWidth}x${configuredHeight}")
                             } else {
-                                onEncodedChunk(chunk, ptsUs, isKey, latencyMs)
+                                val cfgSnap = codecConfig
+                                val genSnap = currentConfigGen
+                                onEncodedChunk(chunk, ptsUs, isKey, latencyMs, genSnap, cfgSnap)
                             }
                         }
                     } catch (e: Exception) {
