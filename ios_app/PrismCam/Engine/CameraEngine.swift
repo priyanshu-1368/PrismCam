@@ -205,10 +205,12 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 }
             }()
             let role: String = {
+                if #available(iOS 17.0, *), dev.deviceType == .external {
+                    return "External"
+                }
                 switch dev.deviceType {
                 case .builtInUltraWideCamera: return "Ultrawide"
                 case .builtInTelephotoCamera: return "Telephoto"
-                case .external: return "External"
                 default: return facing == "front" ? "Front" : "Main Wide"
                 }
             }()
@@ -290,10 +292,10 @@ final class CameraEngine: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate
                 device.activeVideoMaxFrameDuration = frameDur
 
                 if match.isHdr && device.activeFormat.supportedColorSpaces.contains(.HLG_BT2020) {
-                    device.automaticallyConfiguresCaptureDeviceForWideColor = false
+                    session.automaticallyConfiguresCaptureDeviceForWideColor = false
                     device.activeColorSpace = .HLG_BT2020
                 } else {
-                    device.automaticallyConfiguresCaptureDeviceForWideColor = true
+                    session.automaticallyConfiguresCaptureDeviceForWideColor = true
                 }
                 device.unlockForConfiguration()
             } catch {

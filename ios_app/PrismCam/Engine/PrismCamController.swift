@@ -243,7 +243,7 @@ final class PrismCamController: ObservableObject {
         } else {
             idleStopWorkItem?.cancel()
             let item = DispatchWorkItem { [weak self] in
-                guard let self = self, !self.droidCamServer.hasActiveVideoClients() else { return }
+                guard let self = self, !self.droidCamServer.hasActiveVideoClients else { return }
                 self.clientCodecOverride = nil
                 self.clientWidthOverride = nil
                 self.clientHeightOverride = nil
@@ -271,7 +271,7 @@ final class PrismCamController: ObservableObject {
             return
         }
         showViewfinder = true
-        if !droidCamServer.hasActiveVideoClients() {
+        if !droidCamServer.hasActiveVideoClients {
             cameraEngine.start(config: config, streaming: false)
             telemetry.isCameraActive = true
         }
@@ -281,7 +281,7 @@ final class PrismCamController: ObservableObject {
     func closeViewfinder() {
         config.oledSaverEnabled = false
         showViewfinder = false
-        if !droidCamServer.hasActiveVideoClients() {
+        if !droidCamServer.hasActiveVideoClients {
             cameraEngine.stop()
             telemetry.isCameraActive = false
         }
@@ -361,7 +361,7 @@ final class PrismCamController: ObservableObject {
             clientCodecOverride = nil
         }
         if old.micMuted != updated.micMuted {
-            if !updated.micMuted && droidCamServer.hasActiveVideoClients() {
+            if !updated.micMuted && droidCamServer.hasActiveVideoClients {
                 audioEngine.start()
             } else {
                 audioEngine.stop()
